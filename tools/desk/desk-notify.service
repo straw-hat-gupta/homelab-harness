@@ -1,0 +1,12 @@
+[Unit]
+Description=Tell the homelab Lead about new requests
+ConditionUser=@USER@
+
+[Service]
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/lib/desk/desk-notify
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

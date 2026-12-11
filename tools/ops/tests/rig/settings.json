@@ -1,0 +1,55 @@
+{
+ "_about": "Invented values for the test rig.",
+ "proxmox_ssh": "pve-1",
+ "gateway": "192.0.2.1",
+ "lan_ipv6_prefix": "2001:db8:1::/64",
+ "tailnet": "example.ts.net",
+ "lab": {
+  "name": "vm-lab-01",
+  "vmid": 110,
+  "node": "pve-2",
+  "storage": "local-zfs",
+  "template": 9000,
+  "pool": "lab"
+ },
+ "ops": {
+  "name": "vm-ops-01",
+  "vmid": 105,
+  "user": "dev",
+  "desk_port": 2222,
+  "api_hosts": [
+   "192.0.2.12",
+   "192.0.2.11"
+  ],
+  "protected": [
+   401,
+   104,
+   103
+  ],
+  "squad_repo": "example/squad",
+  "reserved_names": [
+   "game-server"
+  ]
+ },
+ "machines": {
+  "vm-workbox-01": {
+   "vmid": 103,
+   "projects": [
+    "demo"
+   ]
+  }
+ },
+ "projects": {
+  "demo": {
+   "may": [
+    "ask",
+    "deploy"
+   ]
+  },
+  "other": {
+   "may": [
+    "ask"
+   ]
+  }
+ }
+}

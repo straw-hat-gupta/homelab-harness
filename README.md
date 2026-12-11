@@ -19,6 +19,10 @@ Start with the [fixture proof guide](docs/getting-started.md). Development check
 | [Code reuse](docs/code-reuse.md) | How to inspect and adopt archived components without inheriting the old architecture |
 | [Decision 0012](docs/adr/0012-managed-agent-runtime-and-cli-first-stages.md) | Why this direction replaces the old platform plan |
 
+## Tools in use beside the harness
+
+[`tools/`](tools/README.md) holds standalone scripts that agent squads use on a homelab today. They are separate from the harness described here and do not count as Stage 1 evidence ([decision 0014](docs/adr/0014-standalone-homelab-tools.md)).
+
 ## First experience we are building
 
 1. Manually prepare a dedicated service VM/container in the cluster.

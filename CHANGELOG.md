@@ -11,6 +11,7 @@
 
 ### Added
 
+- Standalone homelab tools for agent squads in `tools/`, separate from the Stage 1 harness ([ADR-0014](docs/adr/0014-standalone-homelab-tools.md)): a shared test VM (`lab`), a request desk between project squads and the homelab squad (`homelab`, `desk`), changes with the owner's approval (`ops-apply`), and `project-add`.
 - Stage 1A guest-local Claude Agent SDK prototype with bundled official runtime, harness-owned fail-closed tool hooks, one invented-data MCP tool, bounded streaming/cancellation, native-session registration and private SQLite audit. Automated fixture evidence only; subscription/guest acceptance and real Proxmox access remain pending.
 
 - Future host-availability requirement: planned VM migration and cluster-managed recovery after hosting-node failure, with persistent state, stable client reconnection, explicit recovery objectives and no duplicate execution (R-54). Outside Stage 1; not implemented.

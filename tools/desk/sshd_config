@@ -1,0 +1,24 @@
+# The request desk's own SSH server, started by desk-sshd.socket for each connection. Filled in by tools/desk/install. The normal SSH server of this VM is not involved.
+HostKey /etc/desk/ssh_host_ed25519_key
+PidFile none
+AllowUsers desk
+PermitRootLogin no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PubkeyAcceptedAlgorithms ssh-ed25519
+# Written by root only: one line per machine, each tied to `desk serve MACHINE`.
+AuthorizedKeysFile /etc/desk/keys
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+DisableForwarding yes
+PermitTTY no
+PermitTunnel no
+PermitUserRC no
+PermitUserEnvironment no
+LoginGraceTime 15
+MaxAuthTries 3
+MaxSessions 1
+ClientAliveInterval 30
+ClientAliveCountMax 4
+LogLevel VERBOSE

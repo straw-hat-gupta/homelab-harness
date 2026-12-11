@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""lab-build: make or repair the shared test VM. Runs on the owner's Mac, with root SSH to the Proxmox node.
+
+  lab-build --check    show what would happen
+  lab-build            create the VM if it is missing, write its firewall, install Incus and Tailscale
+  lab-build projects   make the lab's projects, limits and machine keys match the settings
+  lab-build join       print the link that adds it to the tailnet (the owner approves it in a browser)
+  lab-build clean      save the empty lab as snapshot `clean`, the state a reset returns to (refuses while containers exist)
+  lab-build rights     give the homelab squad's Proxmox token its narrow right: see, start, stop and reset this VM
+  lab-build certificate   print the lab's public certificate, for lab-connect
+  lab-build remove     stop and delete the VM and its pool (asks for the VM name)
+
+It touches only the VM number in the settings, and only if that VM carries this tool's marker.
+"""
+import json, os, pathlib, re, shlex, subprocess, sys, time
+HERE = pathlib.Path(__file__).resolve().parent
+S = json.loads(pathlib.Path(os.environ.get("HOMELAB_SETTINGS", "~/.config/homelab/settings.json")).expanduser().read_text())
+L = S["lab"]; ID = int(L["vmid"]); NODE = L["node"]; MARK = "made by lab-build"
+for k, rx in (("name", r"[a-z][a-z0-9-]+"), ("node", r"[a-z0-9-]+"), ("storage", r"[a-z0-9-]+"), ("pool", r"[a-z]+"), ("tag", r"tag:[a-z]+")):
+    if not re.fullmatch(rx, str(L[k])): sys.exit(f"settings: bad lab.{k}")
+
+def node(cmd, data=None, check=True):
+    p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", NODE, cmd], input=data, text=True, capture_output=True,
+                       **({} if data else {"stdin": None}))
+    if check and p.returncode: sys.exit(f"on {NODE}: {(p.stderr or p.stdout).strip()[-400:]}")
+    return p.stdout
+
+def guest(script, timeout=1500, **values):
+    head = "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in values.items())
+    out = json.loads(node(f"qm guest exec {ID} --pass-stdin 1 --timeout {timeout} -- /bin/bash -s", head + script))
+    if out.get("exitcode") != 0: sys.exit(f"in {L['name']}: {(out.get('err-data') or str(out)).strip()[-400:]}")
+    return out.get("out-data", "")
+
+def vms(): return {r["vmid"]: r for r in json.loads(node("pvesh get /cluster/resources --type vm --output-format json"))}
+
+def mine():
+    if ID not in vms(): return False
+    if MARK not in node(f"qm config {ID} 2>/dev/null", check=False).replace("%20", " "): sys.exit(f"VM {ID} exists and was not made by this tool; stopping")
+    return True
+
+def firewall():
+    block = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "224.0.0.0/4", "fc00::/7", S["lan_ipv6_prefix"]]
+    return f"""[OPTIONS]
+enable: 1
+policy_in: DROP
+policy_out: ACCEPT
+macfilter: 1
+ipfilter: 0
+dhcp: 1
+ndp: 1
+radv: 0
+
+[IPSET lan_block] # the lab must not reach these
+
+{chr(10).join(block)}
+
+[RULES]
+
+IN ACCEPT -p udp -dport 41641 -log nolog # Tailscale direct connections
+OUT ACCEPT -dest {S['gateway']} -p udp -dport 53 -log nolog # DNS
+OUT ACCEPT -dest {S['gateway']} -p tcp -dport 53 -log nolog # DNS
+OUT DROP -dest +lan_block -log nolog # no home network, private or multicast destinations
+OUT DROP -p tcp -dest fe80::/10 -log nolog
+OUT DROP -p udp -dest fe80::/10 -log nolog
+OUT DROP -p udp -dest ff00::/8 -log nolog
+"""
+
+def wait():
+    for _ in range(90):
+        if "ok" in node(f"qm agent {ID} ping >/dev/null 2>&1 && echo ok", check=False): return
+        time.sleep(4)
+    sys.exit("the VM did not answer within six minutes")
+
+def build(check):
+    exists = mine()
+    free = int(node("awk '/MemTotal/{print int($2/1024)}' /proc/meminfo")) - sum(
+        r["maxmem"] // 2**20 for r in vms().values() if r["node"] == NODE and r["status"] == "running" and r["vmid"] != ID)
+    print(f"{L['name']}: VM {ID} on {NODE}, {L['cores']} cores, {L['memory']} MiB, {L['disk']} GiB; {'exists' if exists else 'will be created'}")
+    if free - L["memory"] < 4096: sys.exit(f"{NODE} would keep only {free - L['memory']} MiB free")
+    if check: print("check only: nothing changed"); return
+    node(f"pvesh get /pools/{L['pool']} >/dev/null 2>&1 || pvesh create /pools --poolid {L['pool']} --comment 'shared test VM'")
+    if not exists:
+        node(f"qm clone {L['template']} {ID} --name {L['name']} --full 1 --storage {L['storage']} --pool {L['pool']} --description '{MARK}; shared test VM, nothing in it is kept' >/dev/null")
+    running = vms()[ID]["status"] == "running"
+    node(f"cat >/etc/pve/firewall/{ID}.fw", firewall())
+    if not running:
+        node(f"qm set {ID} --cores {L['cores']} --memory {L['memory']} --balloon 0 --onboot 1 --ciuser lab --ipconfig0 ip=dhcp --tags lab >/dev/null"
+             f" && qm disk resize {ID} scsi0 {L['disk']}G >/dev/null 2>&1; qm start {ID} >/dev/null")
+    wait(); print("installing (several minutes)", flush=True)
+    print(guest((HERE / "guest/setup.sh").read_text(), VM_NAME=L["name"], GATEWAY=S["gateway"], IMAGES_GIB=L["images_gib"]).strip())
+
+def join():
+    if not mine(): sys.exit("run lab-build first")
+    print(guest(f"""st() {{ tailscale status --json 2>/dev/null | jq -r "$1"; }}
+if [ "$(st .BackendState)" != Running ]; then
+  systemctl reset-failed lab-join 2>/dev/null || true
+  systemctl is-active -q lab-join || systemd-run -q --unit=lab-join tailscale up --reset --hostname={L['name']} --advertise-tags={L['tag']} --ssh=false --accept-routes=false --accept-dns=false
+  for i in $(seq 30); do u=$(st .AuthURL); [ -n "$u" ] && [ "$u" != null ] && break; sleep 1; done
+  if [ -n "$u" ] && [ "$u" != null ]; then echo "open $u"; else journalctl -u lab-join -n 3 -o cat; fi
+else
+  incus config set core.https_address :8443   # reachable over the tailnet only: the VM's firewall and the lab's own rules block the rest
+  echo "joined as $(st .Self.DNSName) $(st '.Self.Tags|join(",")')"; fi
+""", timeout=60).strip())
+
+def projects():
+    if not mine(): sys.exit("run lab-build first")
+    print(guest((HERE / "guest/projects.sh").read_text(), timeout=120, PROJECTS=json.dumps(S["projects"]), MACHINES=json.dumps(S["machines"])).strip())
+
+def clean():
+    if not mine(): sys.exit("run lab-build first")
+    if guest("incus list --all-projects -f csv | wc -l", timeout=30).strip() != "0": sys.exit("there are containers in the lab; nothing changed")
+    node(f"qm listsnapshot {ID} | grep -qw clean && qm delsnapshot {ID} clean >/dev/null; qm snapshot {ID} clean --description 'empty lab; after a reset run lab-build projects' >/dev/null")
+    print("ok snapshot clean")
+
+def rights():
+    """Only on the pool that holds this one VM. No changes, no console, no guest access, no delete."""
+    privs = "Pool.Audit,VM.Audit,VM.PowerMgmt,VM.Snapshot.Rollback"
+    node(f"pveum role list --output-format json | grep -q '\"OpsLab\"' && pveum role modify OpsLab --privs {privs} || pveum role add OpsLab --privs {privs}")
+    node(f"pveum acl modify /pool/{L['pool']} --users ops@pve --roles OpsLab && pveum acl modify /pool/{L['pool']} --tokens 'ops@pve!write' --roles OpsLab")
+    print(node(f"pveum user token permissions ops@pve write --path /vms/{ID}").strip())
+
+def certificate(): print(guest("cat /var/lib/incus/server.crt", timeout=30).strip())
+
+def remove():
+    if not mine(): sys.exit("there is no such VM")
+    if input(f"Delete VM {ID} and everything in it? Type {L['name']}: ") != L["name"]: sys.exit("nothing changed")
+    node(f"qm stop {ID}; qm destroy {ID} --purge 1 && rm -f /etc/pve/firewall/{ID}.fw; pvesh delete /pools/{L['pool']}")
+    print("removed; also delete the device in the Tailscale console")
+
+a = sys.argv[1:]
+if a in ([], ["--check"]): build(bool(a))
+elif a == ["join"]: join()
+elif a == ["projects"]: projects()
+elif a == ["clean"]: clean()
+elif a == ["rights"]: rights()
+elif a == ["certificate"]: certificate()
+elif a == ["remove"]: remove()
+else: sys.exit(__doc__)

@@ -1,0 +1,2 @@
+#!/bin/bash
+echo '[{"vmid":105,"name":"vm-ops-01","node":"pve-2"},{"vmid":103,"name":"vm-workbox-01","node":"pve-1"},{"vmid":104,"name":"game-server","node":"pve-1"},{"vmid":120,"name":"vm-test-01","node":"pve-2","pool":"managed"}]'

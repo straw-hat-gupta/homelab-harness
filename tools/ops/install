@@ -1,0 +1,13 @@
+#!/bin/bash
+# Install or update ops-apply and pve-read on the ops VM. Runs on the owner's Mac; needs root SSH to the Proxmox node.
+# usage: install            install this version; the one before is kept on the VM
+#        install --check    compare with what is installed; changes nothing
+#        install --undo     put the version before back (again: one further back)
+#        install --mac      copy ops-approve, vm-connect, owner-setup and squad-release to ~/.local/bin; do this together with the first
+set -euo pipefail
+cd "$(dirname "$0")"; [[ $# -le 1 ]] || { grep '^#  *usage\|^#    ' "$0"; exit 2; }
+if [[ ${1:-} == --mac ]]; then mkdir -p ~/.local/bin; install -m 755 ops-approve vm-connect owner-setup squad-release ~/.local/bin/; echo "installed in ~/.local/bin"; exit; fi
+. ./installer.sh
+cp -R ops-apply newvm.py guest pve-read on-vm.sh on-vm-lib.sh "$T/"; python3 config.py ops >"$T/homelab.json"
+printf '#!/bin/sh\n# ops: the approved way to change the homelab; ops --help\nexec sudo -n -u opsbroker /usr/local/bin/ops-apply "$@"\n' >"$T/ops"
+case ${1:-} in "") on_vm install; echo "Now also run: install --mac";; --check) on_vm check;; --undo) on_vm undo;; *) die "usage: install [--check|--undo|--mac]";; esac

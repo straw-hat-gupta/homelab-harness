@@ -1,0 +1,22 @@
+[Unit]
+Description=Start the homelab Lead again after a restart of this VM
+ConditionUser=@USER@
+# Nothing to do until the Space exists.
+ConditionPathExists=%h/.local/bin/squad
+ConditionPathExists=%h/.local/state/squad/spaces/homelab/runtime.json
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# A Space that was stopped on purpose (`squad stop`) stays stopped.
+ExecCondition=/bin/sh -c 'jq -e ".draining != true" "$HOME/.local/state/squad/spaces/homelab/runtime.json" >/dev/null'
+ExecStart=%h/.local/bin/squad up --space homelab
+# The Lead lives in Herdr, not in this service.
+KillMode=process
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target

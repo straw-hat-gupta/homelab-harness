@@ -1,0 +1,25 @@
+#!/bin/bash
+# Put the squad's software on the ops VM: Claude Code, Codex, the GitHub tool, and the newest signed squad release.
+# The same steps as `ops vm-home` does on a new workbox, without a browser. Runs on the owner's Mac; run it again to update.
+# It signs nothing in and starts no squad: afterwards run `vm-connect OPS-VM-NAME`, then `squad up` when you want the squad.
+# usage: agents            install or update
+#        agents --check    what is there and which release is the newest; changes nothing
+# Back to the release before: squad rollback, on the VM.
+set -euo pipefail
+cd "$(dirname "$0")"; . ./installer.sh
+case ${1:-} in "") CHECK=0;; --check) CHECK=1;; *) die "usage: agents [--check]";; esac
+REPO=$(cfg ops.squad_repo); [[ $REPO =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ ]] || die "bad ops.squad_repo in the settings"
+VMUSER=$(cfg ops.user); [[ $VMUSER =~ ^[a-z][a-z0-9_-]*$ ]] || die "bad ops.user in the settings"
+cp guest/common.sh guest/vm-home.sh "$T/"
+printf 'U=%s VM_NAME=%s CHECK=%s AGENT_BROWSER= REPO=https://github.com/%s.git\n' "$VMUSER" "$OPS" "$CHECK" "$REPO" >"$T/values"
+cat >"$T/on-vm.sh" <<'VM'
+# Root on the ops VM. The read-only download token stays in this process and is not stored for the squad.
+set -euo pipefail
+. ./values; RELEASE_TOKEN=$(cat /etc/ops/squad-release.token) SIGNERS=$(cat /etc/ops/allowed_signers)
+[ "$(hostname)" = "$VM_NAME" ] || { echo "this is $(hostname), not $VM_NAME" >&2; exit 1; }
+. ./common.sh
+[ "$1" = 1 ] || { touch "$LOG"; chmod 600 "$LOG"; packages; ok "base software"; }
+D=$PWD; cd /   # the squad's user may not enter this folder
+. "$D/vm-home.sh"
+VM
+LIMIT=1800 on_vm "$CHECK"

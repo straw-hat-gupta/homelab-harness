@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""homelab: ask the homelab squad for something on the homelab itself. Ordinary tests go to `lab`, not here.
+
+  homelab ask "QUESTION OR TASK"                 information, or something without code
+  homelab deploy  --what "..." --check "..." --expect "..." [--cleanup "..."] [--commit REV]
+  homelab test-on-homelab  (same options)        try this commit on a real machine or service
+  homelab status [ID]      homelab result ID      homelab cancel ID
+
+Options for all: --project P (default: the repository's name), --space S (default: this squad's Space).
+The request is kept here until the homelab squad's machine has it, so it may be sent while that machine is off.
+Your Lead gets a short note when the answer is ready. Changes to real machines need the owner's approval; that can take a while.
+Never put passwords, tokens or keys in a request.
+"""
+import datetime as dt, fcntl, json, os, pathlib, re, secrets, subprocess, sys, tempfile
+BOX = pathlib.Path(os.environ.get("HOMELAB_BOX", "~/.local/state/homelab")).expanduser()
+CONF = pathlib.Path(os.environ.get("HOMELAB_CONF", "~/.config/homelab")).expanduser()
+DONE = ("done", "failed", "refused", "cancelled", "not accepted")
+STATES = DONE + ("queued", "taken", "needs-approval")
+
+def call(head, data=b""):
+    """One exchange with the desk. None = it cannot be reached now."""
+    cmd = json.loads(os.environ["HOMELAB_SSH"]) if "HOMELAB_SSH" in os.environ else ["ssh", "-F", str(CONF / "ssh_config"), "desk"]
+    try: p = subprocess.run(cmd, input=json.dumps(head).encode() + b"\n" + data, capture_output=True, timeout=240)
+    except (subprocess.TimeoutExpired, OSError): return None
+    try: a = json.loads(p.stdout)
+    except ValueError: return None
+    return safe(a) if isinstance(a, dict) and "ok" in a and not a.get("retry") else None
+def safe(x):
+    """The other side's text without control characters, and only states we know."""
+    if isinstance(x, dict): return {k: safe(v) for k, v in x.items() if k != "state" or v in STATES}
+    if isinstance(x, list): return [safe(v) for v in x]
+    return "".join(c for c in x if c in "\n\t" or c.isprintable()) if isinstance(x, str) else x
+def git(*a):
+    p = subprocess.run(["git", *a], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else ""
+def own_folder():
+    """A temporary folder where an agent's sandbox may not write: not /tmp, and not the place TMPDIR names."""
+    d = pathlib.Path("~/.local/state/homelab-tools").expanduser(); d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return tempfile.TemporaryDirectory(dir=d)
+def clean_copy(rev, folder):
+    """(commit, environment) for Git commands in `folder`, an empty repository that borrows this one's objects. Git runs programs that a
+    repository's own settings name (hooks, filters); an agent can write those settings, and this tool runs outside the agent's sandbox."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,200}", rev): return None, None   # a branch, a tag or a commit, no expressions
+    ask = lambda *a: subprocess.run(["git", "rev-parse", *a], capture_output=True, text=True).stdout.strip()
+    found, objects = ask("--verify", "--end-of-options", rev).split("\n")[-1], ask("--path-format=absolute", "--git-path", "objects")
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1"}
+    subprocess.run(["git", "init", "-q", "--bare", "--template=", folder], env=env, capture_output=True)
+    env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = objects
+    return subprocess.run(["git", "rev-parse", "--verify", "-q", f"{found}^{{commit}}"], cwd=folder, env=env, capture_output=True, text=True).stdout.strip() if found else "", env
+def read(i):
+    if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{12}", i): sys.exit("homelab: bad request number")
+    try: return json.loads((BOX / f"{i}.json").read_text())
+    except FileNotFoundError: sys.exit(f"homelab: no request {i} on this machine")
+def write(r):
+    BOX.mkdir(parents=True, exist_ok=True, mode=0o700); t = BOX / f".{r['request']['id']}.{os.getpid()}"
+    t.write_text(json.dumps(r, indent=1)); os.replace(t, BOX / f"{r['request']['id']}.json")
+def every(): return [json.loads(f.read_text()) for f in sorted(BOX.glob("[0-9]*.json"))] if BOX.is_dir() else []
+
+def send(r):
+    b = BOX / f"{r['request']['id']}.bundle"; data = b.read_bytes() if b.exists() else b""
+    a = call({"do": "submit", "request": r["request"], "bundle": len(data)}, data)
+    if a is None: return False
+    if a["ok"]: r["state"] = a.get("state", "queued")
+    else: r["state"], r["why"] = "not accepted", a.get("why", "no reason given")
+    b.unlink(missing_ok=True); write(r); return True
+
+def note(r):
+    """A short fixed-form note to the Lead that asked. Text from the other side is never put in it."""
+    i, space = r["request"]["id"], r["request"]["space"]
+    try:
+        hc = lambda *a: json.loads(subprocess.run(["hc", *a, "--json"], capture_output=True, text=True, timeout=20).stdout)
+        tabs = {t["address"]: hc("get", t["address"]).get("labels") or {} for t in hc("ls")["terminals"]}   # `ls` has no labels
+        lead = next(a for a, l in tabs.items() if l.get("herdr.space") == space and l.get("herdr.tab") == "lead")
+        ok = subprocess.run(["hc", "send", lead, f"homelab request {i} is now: {r['state']}. Read it with: homelab result {i}"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, ValueError, KeyError, StopIteration, subprocess.TimeoutExpired): ok = False
+    return ok
+
+def sync():
+    """Run by a timer: send what is waiting, ask about open requests, tell the Lead about changes."""
+    if not BOX.is_dir(): return 0
+    lock = open(BOX / ".lock", "w")
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: return 0   # another sync is busy with it
+    rs = every()
+    for r in rs:
+        if r["state"] == "waiting to be sent": send(r)
+    live = [r for r in rs if r["state"] not in DONE and r["state"] != "waiting to be sent"]
+    if live:
+        a = call({"do": "get", "ids": [r["request"]["id"] for r in live]}) or {}
+        new = {x["id"]: x["state"] for x in a.get("requests", []) if "id" in x and "state" in x}
+        for r in live:
+            if new.get(r["request"]["id"], r["state"]) != r["state"]: r["state"] = new[r["request"]["id"]]; write(r)
+    for r in rs:
+        if r["state"] in DONE + ("needs-approval",) and r.get("told") != r["state"] and note(r): r["told"] = r["state"]; write(r)
+    return 0
+
+def ask(do, a):
+    o, rest, k = {}, [], 0
+    while k < len(a):
+        if a[k].startswith("--"):
+            if a[k][2:] not in ("project", "space", "what", "check", "expect", "cleanup", "commit") or k + 1 == len(a): sys.exit(f"homelab: unknown option {a[k]}; see homelab --help")
+            o[a[k][2:]] = a[k + 1]; k += 2
+        else: rest.append(a[k]); k += 1
+    top = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    r = {"id": dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-") + secrets.token_hex(6), "action": do,
+         "project": o.get("project") or (pathlib.Path(top).parent.name if top else ""), "space": o.get("space") or os.environ.get("SQUAD_SPACE") or "none",
+         "what": o.get("what") or " ".join(rest), **{x: o[x] for x in ("check", "expect", "cleanup") if x in o}}
+    if not r["what"].strip(): sys.exit("homelab: say what you need")
+    if not r["project"]: sys.exit("homelab: which project? use --project NAME")
+    BOX.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if do != "ask" or "commit" in o:
+        with own_folder() as t:
+            commit, env = clean_copy(o.get("commit") or "HEAD", t)
+            r["commit"] = commit or sys.exit("homelab: no such commit here; --commit takes a branch, a tag or a commit")
+            ref = f"refs/homelab/{r['id']}"; subprocess.run(["git", "update-ref", ref, commit], cwd=t, env=env, capture_output=True)
+            p = subprocess.run(["git", "bundle", "create", "-q", str((BOX / f"{r['id']}.bundle").absolute()), ref], cwd=t, env=env, capture_output=True, text=True)
+        if p.returncode: sys.exit(f"homelab: could not pack the code: {p.stderr.strip()[-200:]}")
+    rec = {"request": r, "state": "waiting to be sent"}; write(rec)
+    if not send(rec): print(f"{r['id']}: the homelab squad's machine does not answer now; it will be sent by itself"); return 0
+    if rec["state"] == "not accepted": rec["told"] = rec["state"]; write(rec); print(f"{r['id']}: not accepted: {rec['why']}"); return 1
+    print(f"{r['id']}: {rec['state']}. Your Lead gets a note when it is answered."); return 0
+
+def main(a):
+    if not a or a[0] in ("-h", "--help", "help"): print(__doc__.strip()); return 0
+    if a[0] in ("ask", "deploy", "test-on-homelab") and os.environ.get("SQUAD_NO_NETWORK"): sys.exit("homelab: this task is marked sensitive and has no network; your Lead can ask")
+    if a[0] in ("ask", "deploy", "test-on-homelab"): return ask(a[0], a[1:])
+    if a[0] == "sync": return sync()
+    if a[0] == "status" and len(a) == 1:
+        sync()
+        for r in every()[-20:]: print(f"{r['request']['id']}  {r['state']:<18} {r['request']['project']:<20} {r['request']['action']}")
+        return 0
+    if a[0] in ("status", "result", "cancel") and len(a) == 2:
+        r = read(a[1])
+        if a[0] == "cancel" and r["state"] == "waiting to be sent": r["state"] = r["told"] = "cancelled"; write(r); print("cancelled"); return 0
+        x = call({"do": "cancel", "id": a[1]} if a[0] == "cancel" else {"do": "get", "ids": [a[1]], "answer": a[0] == "result"})
+        if x is None: print(f"{r['state']} (the homelab squad's machine does not answer now)"); return 1
+        if not x["ok"]: print(x.get("why")); return 1
+        x = x["requests"][0] if x.get("requests") else x
+        if x.get("state"): r["state"] = x["state"]; r["told"] = r["state"]; write(r)
+        print(f"{a[1]}: {r['state']}" + (f": {r['why']}" if r.get("why") else ""))
+        if a[0] == "result": print("\nFrom the homelab squad:\n" + x["answer"] if x.get("answer") else "\nno answer yet")
+        return 0
+    sys.exit("homelab: unknown command; see homelab --help")
+if __name__ == "__main__": sys.exit(main(sys.argv[1:]))

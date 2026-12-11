@@ -1,0 +1,29 @@
+[Unit]
+Description=Homelab request desk: one connection
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=-/usr/sbin/sshd -i -e -f /etc/desk/sshd_config
+StandardInput=socket
+StandardError=journal
+# Longer than the desk itself waits for a slow sender.
+RuntimeMaxSec=400
+# /run/sshd is shared with the normal SSH server, so it stays when this one stops.
+RuntimeDirectory=sshd
+RuntimeDirectoryPreserve=yes
+# Everything a request starts stays inside this service: it can write only its own folder and talk only over Tailscale.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/desk
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_KILL
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=100.64.0.0/10
+MemoryMax=300M
+TasksMax=12

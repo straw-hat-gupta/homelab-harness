@@ -48,3 +48,15 @@ The documentation reset/host-recovery records above describe earlier checkpoints
 The owner-run procedure is [getting started](getting-started.md). All Stage 1 acceptance boxes remain unchecked. Pre-inference context quotas, future broker OS isolation, native transcript retention/export and actual child-process behavior remain explicit gates. No lab credentials may be supplied. CI runs fixture checks only; its result is recorded in the PR after publication. Documentation-only inventory counts above do not describe this new implementation tree.
 
 Final local inventory/check: 64 tracked files; 172 repository-relative links, 7 local heading anchors and 24 non-v0 tables pass. Safety/secrets, all nine v0 documents and LICENSE/NOTICE match main. Diff whitespace, CLI help, locked sync, Ruff and strict Pyright pass. Local automated suite: 36 passed with warnings treated as errors. No live runtime or lab capability is claimed.
+
+## Standalone tools in `tools/`, 2026-12-10
+
+These results are about the scripts in `tools/` only. They are not Stage 1 evidence.
+
+| Check | Result |
+|---|---|
+| Unit tests | 37 pass: `python3 -m unittest discover -s tools/tests` |
+| Container rig | `ops` 193 and `desk` 67 checks pass, with the real installers, accounts, sudo rules and SSH server on Ubuntu 24.04, and a fake Proxmox |
+| Review | A second agent that did not write the code reviewed permissions and access and repeated its attacks after the fixes. Open items are in the pull request |
+| Owner's lab | Installed with approval. From a workbox: an allowed question was answered; a forbidden action, an unregistered project and a text with a password were refused; the desk's key gave no shell, terminal, forwarding or file copy. On the ops VM: protected machines, `sudo`, the token and the approval folder were refused |
+| Not tested | A restart of the ops VM with a running squad, a second workbox on the real network, and a squad that uses these tools in real work |

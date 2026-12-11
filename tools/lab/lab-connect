@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""lab-connect MACHINE: let one machine use the lab. Runs on the owner's Mac; safe to run again.
+
+Installs the Incus client and the `lab` command there, makes a key on that machine (the private half never leaves it), writes the
+public certificate into the settings file, and pins the lab's own certificate, read through Proxmox and not over the network.
+  lab-connect MACHINE --undo    remove the remote, the key and the command there, and the certificate from the lab
+"""
+import importlib.machinery, importlib.util, json, os, pathlib, subprocess, sys
+HERE = pathlib.Path(__file__).resolve().parent
+PATH = pathlib.Path(os.environ.get("HOMELAB_SETTINGS", "~/.config/homelab/settings.json")).expanduser()
+S = json.loads(PATH.read_text())
+args = [a for a in sys.argv[1:] if a != "--undo"]
+if len(args) != 1 or args[0] not in S["machines"]: sys.exit(__doc__ + "\nMachines in the settings: " + (", ".join(S["machines"]) or "none"))
+NAME = args[0]; M = S["machines"][NAME]; HOST = f"{M.get('user') or S['ops']['user']}@{NAME}.{S['tailnet']}"
+
+def there(script, data=None):
+    p = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", HOST, "bash -c " + __import__("shlex").quote("set -euo pipefail; umask 077\n" + script)],
+                       input=data, text=True, capture_output=True, **({} if data is not None else {"stdin": None}))
+    if p.returncode: sys.exit(f"on {NAME}: {(p.stderr or p.stdout).strip()[-400:]}")
+    return p.stdout
+def build(*a): return subprocess.run([str(HERE / "lab-build"), *a], check=True, capture_output=True, text=True).stdout.strip()
+def save():
+    t = PATH.with_suffix(".new"); t.write_text(json.dumps(S, indent=2)); t.chmod(0o600); t.replace(PATH)
+
+if "--undo" in sys.argv:
+    M.pop("lab_certificate", None); save(); print(build("projects"))
+    print(there("incus remote remove lab 2>/dev/null || true; rm -f ~/.local/bin/lab ~/.config/incus/client.crt ~/.config/incus/client.key; echo ok removed")); sys.exit()
+
+M["lab_certificate"] = there("""command -v incus >/dev/null || { sudo -n apt-get -qq update; sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -qqy --no-install-recommends incus-client; } >/dev/null 2>&1 || { echo 'could not install incus-client' >&2; exit 1; }
+d=~/.config/incus; mkdir -p $d
+[ -s $d/client.crt ] || openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -nodes -days 3650 -subj "/CN=$(hostname)" -keyout $d/client.key -out $d/client.crt 2>/dev/null
+cat $d/client.crt""").strip()
+if "PRIVATE" in M["lab_certificate"] or not M["lab_certificate"].startswith("-----BEGIN CERTIFICATE"): sys.exit("that is not a public certificate; nothing was saved")
+save(); print(build("projects"))
+there("mkdir -p ~/.config/incus/servercerts; cat >~/.config/incus/servercerts/lab.crt", build("certificate") + "\n")
+url = f"https://{S['lab']['name']}.{S['tailnet']}:8443"
+there(f"incus remote list -f csv | grep -q '^lab,' || incus remote add lab {url} --protocol incus --auth-type tls", json.dumps(M["projects"][0]).strip(chr(34)) + "\n")  # it asks for a starting project
+there("mkdir -p ~/.local/bin; cat >~/.local/bin/lab.new; chmod 755 ~/.local/bin/lab.new; mv ~/.local/bin/lab.new ~/.local/bin/lab", (HERE / "lab").read_text())
+print(f"ok {NAME} uses the lab; projects: " + there("incus project list lab: -f csv | cut -d, -f1").replace("\n", " ").replace("(current)", "").strip())

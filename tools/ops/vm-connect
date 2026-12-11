@@ -1,0 +1,88 @@
+#!/bin/bash
+# vm-connect: finish a new workbox from the owner's Mac. Run it after vm-home; run it again at any time, finished steps are skipped.
+#   1. trust the VM's SSH key, read through Proxmox rather than from the network   2. hand over the Claude token from my Keychain
+#   3. Codex sign-in (a code in the browser)   4. add the workbox to Herdr
+# With --github it does only step 1 and one more thing: sign the workbox in to GitHub with a token I paste (never shown).
+# Use that when I add a project; a workbox starts without one.
+# Tokens travel over SSH on stdin: never in a command line, a file on the Mac or the output.
+#
+# usage: vm-connect NAME [--github]
+set -euo pipefail
+NAME=${1:-} GITHUB=0
+[[ ${2:-} == --github ]] && { GITHUB=1; set -- "$1"; }
+[[ $NAME =~ ^[a-z][a-z0-9-]{1,30}[a-z0-9]$ && $# == 1 ]] || { echo "usage: vm-connect NAME [--github]" >&2; exit 2; }
+cfg() {  # one value from the owner's private settings; a second argument is used when it is not there
+  python3 -c 'import json,os,sys
+v=json.load(open(os.path.expanduser(os.environ.get("HOMELAB_SETTINGS","~/.config/homelab/settings.json"))))
+for k in sys.argv[1].split("."): v=v.get(k) if isinstance(v,dict) else None
+if v is None and len(sys.argv)<3: sys.exit("settings: %s is missing"%sys.argv[1])
+print(sys.argv[2] if v is None else v)' "$@"
+}
+TAILNET=$(cfg tailnet) PVE=$(cfg proxmox_ssh) VMUSER=$(cfg ops.user) OPS=$(cfg ops.vmid)
+[[ $TAILNET =~ ^[a-z0-9.-]+$ && $PVE =~ ^[a-z][a-z0-9.-]*$ && $VMUSER =~ ^[a-z][a-z0-9_-]*$ ]] || { echo "settings: bad tailnet, proxmox_ssh or ops.user" >&2; exit 1; }
+FQDN=$NAME.$TAILNET
+T=$VMUSER@$FQDN
+mkdir -p ~/.ssh; touch ~/.ssh/known_hosts
+die() { echo "vm-connect: $*" >&2; exit 1; }
+
+# 1. Only VMs in pool `managed` and the ops VM itself, so a wrong name cannot touch another machine.
+read -r NODE VMID < <(ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$PVE" "pvesh get /cluster/resources --type vm --output-format json" |
+  python3 -c 'import json,sys
+for r in json.load(sys.stdin):
+    if r.get("name")==sys.argv[1] and (r.get("pool")=="managed" or str(r.get("vmid"))==sys.argv[2]) and not r.get("template"): print(r["node"], r["vmid"])' "$NAME" "$OPS") ||
+  die "no VM named $NAME in pool managed"
+[[ $NODE =~ ^[a-z][a-z0-9-]+$ && $VMID =~ ^[0-9]+$ ]] || die "unexpected answer from Proxmox"
+KEY=$(ssh -n -o BatchMode=yes "$NODE" "qm guest exec $VMID -- cat /etc/ssh/ssh_host_ed25519_key.pub" |
+  python3 -c 'import json,sys; print(" ".join(json.load(sys.stdin).get("out-data","").split()[:2]))')
+[[ $KEY =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+$ ]] || die "could not read the VM's SSH key through Proxmox"
+KNOWN=$(ssh-keygen -F "$FQDN" -f ~/.ssh/known_hosts 2>/dev/null | awk '$2=="ssh-ed25519"{print $2" "$3}' || true)
+if [[ $KNOWN != "$KEY" ]]; then
+  [[ -z $KNOWN ]] || { ssh-keygen -R "$FQDN" -f ~/.ssh/known_hosts >/dev/null 2>&1; echo "replaced the saved key of an older VM named $NAME"; }
+  printf '%s %s\n' "$FQDN" "$KEY" >>~/.ssh/known_hosts
+fi
+S=(ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "$T")
+N=(ssh -n "${S[@]:1}")  # for commands that must not read what I type here
+"${N[@]}" true || die "cannot sign in to $T"
+echo "ok: SSH to $NAME"
+
+# GitHub, only when asked: run it when a project is added, until something hands out short-lived tokens
+if [[ $GITHUB == 1 ]]; then
+  read -rsp "Paste the GitHub token for this workbox's projects, or press Enter to skip (nothing will show): " TOKEN; echo
+  if [[ -z $TOKEN ]]; then echo "skipped: GitHub"
+  else
+    [[ $TOKEN == github_pat_* ]] || die "that is not a fine-grained GitHub token (it should start with github_pat_)"
+    printf '%s\n' "$TOKEN" | "${S[@]}" 'gh auth login --hostname github.com --git-protocol https --with-token && gh auth setup-git' || die "GitHub did not accept the token"
+    unset TOKEN
+    "${N[@]}" 'set -e; u=$(gh api user); l=$(jq -r .login <<<"$u"); git config --global user.name "$(jq -r ".name // .login" <<<"$u")"; git config --global user.email "$(jq -r .id <<<"$u")+$l@users.noreply.github.com"; echo "ok: GitHub as $l"'
+  fi
+exit 0
+fi
+
+# 2. Claude. Herdr gives new terminals the environment of the user session, so that session restarts once.
+NEW=$(security find-generic-password -a "$VMUSER" -s claude-setup-token -w 2>/dev/null) || die "no claude-setup-token in the Keychain"
+[[ $NEW == sk-ant-oat* ]] || die "the Keychain entry is not a Claude setup token"
+WHAT=$(printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$NEW" | "${S[@]}" 'set -e; umask 077; d=~/.config/environment.d; f=$d/50-claude.conf; mkdir -p "$d"; cat >"$f.new"
+  if cmp -s "$f.new" "$f"; then rm "$f.new"; echo same; else
+  n=$(PATH=$HOME/.local/bin:$PATH hc ls --json | jq ".terminals | length")
+  mv "$f.new" "$f"
+  if [ "$n" = 0 ]; then echo new; else echo busy; fi; fi') || die "could not hand over the Claude token"
+unset NEW
+RESTART="qm guest exec $VMID --timeout 60 -- sh -c 'systemctl restart user@\$(id -u $VMUSER)'"   # as root through Proxmox: an agent user may have no sudo
+case $WHAT in
+  new) ssh -n -o BatchMode=yes "$NODE" "$RESTART" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("exitcode",1))' || die "the token is saved, but the user session did not restart"; echo "ok: Claude token";;
+  busy) echo "ok: Claude token saved. Terminals are open on $NAME, so agents use it after this VM restarts";;
+  *) echo "ok: Claude token";;
+esac
+
+# 3. Codex: only the review and fixing roles use it, so it may be skipped
+if "${N[@]}" '~/.local/bin/codex login status' >/dev/null 2>&1; then echo "ok: Codex (already signed in)"
+else
+  read -rp "Sign in to Codex now? A code appears to enter in your browser. [Y/n] " A
+  [[ $A == [nN]* ]] && echo "skipped: Codex" || { ssh -t "$T" '~/.local/bin/codex login --device-auth' && echo "ok: Codex" || echo "Codex is not signed in; run vm-connect $NAME again"; }
+fi
+
+# 4. Herdr on this Mac
+if hc machine ls --json | python3 -c 'import json,sys; sys.exit(not any(m["name"]==sys.argv[1] for m in json.load(sys.stdin)["machines"]))' "$NAME"; then
+  echo "ok: Herdr (already added)"
+else hc machine add "$T" --name "$NAME" >/dev/null && echo "ok: Herdr"; fi
+echo "Done. Open $NAME in Herdr to add a project. If it needs GitHub, first run: vm-connect $NAME --github"

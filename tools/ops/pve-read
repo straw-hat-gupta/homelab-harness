@@ -1,0 +1,30 @@
+#!/usr/bin/python3 -I
+"""pve-read /path: one GET from the Proxmox API with the read-only token, as JSON. It cannot change anything.
+
+  pve-read /cluster/resources
+  pve-read '/nodes/NODE/tasks?limit=20'
+"""
+import json, os, pwd, re, ssl, sys, urllib.error, urllib.request
+TOKEN = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".config/proxmox/read.token")
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):  # the token goes to the named hosts only
+    def redirect_request(self, *a): return None
+
+def main(a):
+    if len(a) != 1 or a[0] in ("-h", "--help"): print(__doc__.strip()); return 0 if a else 2
+    if not re.fullmatch(r"(/[A-Za-z0-9_.:@%-]+)+/?(\?[A-Za-z0-9_.:@%=&,-]*)?", a[0]) or ".." in a[0] or "%2e" in a[0].lower(): sys.exit("pve-read: give an API path such as /cluster/resources")
+    try:
+        with open("/etc/ops/homelab.json") as f: hosts = json.load(f)["api_hosts"]
+        with open(TOKEN) as f: token = f.read().strip()
+    except (OSError, ValueError, KeyError) as e: sys.exit(f"pve-read: not set up here ({type(e).__name__})")
+    if not token.startswith("PVEAPIToken=") or "\n" in token: sys.exit("pve-read: the token file has an unexpected format")
+    web = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    for h in hosts:
+        try:
+            with web.open(urllib.request.Request(f"https://{h}:8006/api2/json{a[0]}", headers={"Authorization": token}), timeout=30) as r:
+                print(json.dumps(json.load(r).get("data"), indent=1)); return 0
+        except urllib.error.HTTPError as e: sys.exit(f"pve-read: Proxmox says {e.code}" + {401: ", the token is not accepted", 403: ", the read-only token may not see this", 501: ", no such path"}.get(e.code, ""))
+        except ValueError: sys.exit("pve-read: the answer is not JSON")
+        except OSError: continue
+    sys.exit("pve-read: no Proxmox host answers")
+if __name__ == "__main__": sys.exit(main(sys.argv[1:]))
