@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs as root on the ops VM, sent by tools/ops/install. usage: on-vm.sh install|check|undo
 set -euo pipefail
-NAME=ops PATHS=(/usr/local/bin/ops-apply /usr/local/bin/ops /usr/local/bin/pve-read /usr/local/lib/ops-apply /etc/ops/homelab.json)
+NAME=ops PATHS=(/usr/local/bin/ops-apply /usr/local/bin/ops /usr/local/bin/pve-read /usr/local/lib/ops-apply) CONFIG=(/etc/ops/homelab.json)
 . ./on-vm-lib.sh
 L=/usr/local/lib/ops-apply U=$(python3 -c 'import json; print(json.load(open("homelab.json"))["user"])')
 rule() { sudo -l -U "$U" 2>/dev/null | grep -Eq '\(opsbroker\) NOPASSWD: /usr/local/bin/ops-apply$'; }
@@ -20,8 +20,9 @@ files() {
   install -d -o root -g root -m 755 $L $L/guest; rm -f $L/guest/*
   install -o root -g root -m 644 newvm.py $L/newvm.py; install -o root -g root -m 644 guest/* $L/guest/
   install -o root -g root -m 755 ops pve-read ops-apply /usr/local/bin/
-  install -o root -g root -m 644 homelab.json /etc/ops/homelab.json
+  configs
 }
+configs() { install -o root -g root -m 644 homelab.json /etc/ops/homelab.json; }
 check() {
   BAD=0; local f
   for f in ops ops-apply pve-read; do same $f /usr/local/bin/$f; done
@@ -30,6 +31,7 @@ check() {
   need "$U cannot write the tools or the settings" "! runuser -u $U -- sh -c '[ -w /usr/local/bin/ops-apply ] || [ -w $L/newvm.py ] || [ -w /etc/ops/homelab.json ] || [ -w /etc/ops ]'"
   for f in write.token read.token vm-ssh-keys.pub tailscale-oauth.json squad-release.token allowed_signers; do
     need "/etc/ops/$f is there, readable by opsbroker alone" "[ -s /etc/ops/$f ] && [ \"\$(stat -c '%a %U' /etc/ops/$f)\" = '400 opsbroker' ]"; done
+  need "no other file in /etc/ops can be read by everyone" "[ -z \"\$(find /etc/ops -type f -perm /o+r ! -name homelab.json)\" ]"
   need "ops answers" "runuser -u $U -- ops --help"
   return $BAD
 }

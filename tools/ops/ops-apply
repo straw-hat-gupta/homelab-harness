@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import re
+import resource
 import secrets
 import ssl
 import sys
@@ -48,7 +49,7 @@ SET_KEYS = {
     "memory": r"^(5[1-9][0-9]|[6-9][0-9]{2}|[1-9][0-9]{3,4})$",  # 512..99999 MiB
     "balloon": r"^(0|[1-9][0-9]{2,4})$",
     "name": r"^[a-z0-9][a-z0-9-]{0,62}$",
-    "description": r"^[A-Za-z0-9_ .,:;()/@+=#-]{0,200}$",
+    "description": r"^(?!.*  )[A-Za-z0-9_ .,:;()/@+=#-]{0,200}$",
     "tags": r"^[a-z0-9_-]{1,30}(;[a-z0-9_-]{1,30}){0,9}$",
     "onboot": r"^[01]$",
 }
@@ -116,6 +117,18 @@ def log(event, **fields):
             f.write(line + "\n")
     except OSError as e:
         syslog.syslog(syslog.LOG_ERR, f"cannot append to {LOG_FILE}: {e}")
+        if event in ("pending", "approved-run", "start"):  # written before the change; without it there is no change
+            raise OpsError("the log cannot be written; nothing was done")
+
+
+def put(path, data):
+    """Whole or not at all: a full disk or a limit set by the caller leaves no half file behind."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def token(path=None):
@@ -258,6 +271,11 @@ def show(text):
     return "".join(c if c.isprintable() else "?" for c in str(text))[:300]
 
 
+def text(key, value):
+    """Free text in quotes, so that it cannot look like a line of ours."""
+    return f'"{show(value)}"' if key == "description" and value not in ("", "not set") else show(value)
+
+
 def vm_line(args, g):
     return f"VM {args[0]} ({show(g.get('name'))}) on {g['node']}"
 
@@ -300,7 +318,7 @@ def c_set(args):
     def run():
         api("PUT", f"/nodes/{g['node']}/qemu/{args[0]}/config", params)
         return "OK"
-    return [f"change {vm_line(args, g)}"] + [f"{k}: {show(now.get(k, 'not set'))} -> {v or '(empty)'}" for k, v in params.items()], run
+    return [f"change {vm_line(args, g)}"] + [f"{k}: {text(k, now.get(k, 'not set'))} -> {text(k, v) or '(empty)'}" for k, v in params.items()], run
 
 
 def c_grow(args):
@@ -444,9 +462,8 @@ def new_request(action, args, will):
            "created": int(time.time()), "used": False}
     req["hash"] = req_hash(req)
     os.makedirs(PENDING_DIR, mode=0o700, exist_ok=True)
-    with open(os.path.join(PENDING_DIR, req["id"] + ".json"), "x") as f:
-        json.dump(req, f, indent=1)
     log("pending", request=req["id"], action=action, args=args, will=will)
+    put(os.path.join(PENDING_DIR, req["id"] + ".json"), req)
     return req
 
 
@@ -456,8 +473,11 @@ def pending_requests():
     for fn in os.listdir(PENDING_DIR) if os.path.isdir(PENDING_DIR) else []:
         if not fn.endswith(".json"):
             continue
-        with open(os.path.join(PENDING_DIR, fn)) as f:
-            out.append(json.load(f))
+        try:
+            with open(os.path.join(PENDING_DIR, fn)) as f:
+                out.append(json.load(f))
+        except ValueError:  # one damaged file does not stop the others
+            print(f"note: request file {fn} is damaged and was skipped", file=sys.stderr)
     return sorted((r for r in out if not r.get("used") and r.get("will")), key=lambda r: r["created"])
 
 
@@ -509,7 +529,6 @@ def a_run(args):
     with open(os.path.join(PENDING_DIR, rid + ".lock"), "w") as lock:  # two runs at once: the second finds it used
         fcntl.flock(lock, fcntl.LOCK_EX)
         req, do = use_approval(rid, ppath, apath)
-    log("approved-run", request=rid, action=req["action"], args=req["args"])
     result = newvm().start_approved(req["args"], req) if req["action"] == "vm-create" else do()
     return result, req["action"], req["args"]
 
@@ -539,8 +558,8 @@ def use_approval(rid, ppath, apath):
         raise OpsError("something changed since this was approved; ask for it again")
     req["used"] = True
     req["used_at"] = int(time.time())
-    with open(ppath, "w") as f:
-        json.dump(req, f, indent=1)
+    log("approved-run", request=rid, action=req["action"], args=req["args"])
+    put(ppath, req)
     return req, do
 
 
@@ -565,6 +584,8 @@ def main(argv):
         return 0
     action, args = argv[0], argv[1:]
     try:
+        if resource.getrlimit(resource.RLIMIT_FSIZE)[0] != resource.RLIM_INFINITY:
+            raise OpsError("started with a limit on file size (ulimit -f); refusing")
         load_conf()
         if action in NEEDS_APPROVAL and action not in VM_TOOLS:
             request(action, args)

@@ -11,7 +11,7 @@ The request is kept here until the homelab squad's machine has it, so it may be 
 Your Lead gets a short note when the answer is ready. Changes to real machines need the owner's approval; that can take a while.
 Never put passwords, tokens or keys in a request.
 """
-import datetime as dt, fcntl, json, os, pathlib, re, secrets, subprocess, sys
+import datetime as dt, fcntl, json, os, pathlib, re, secrets, subprocess, sys, tempfile
 BOX = pathlib.Path(os.environ.get("HOMELAB_BOX", "~/.local/state/homelab")).expanduser()
 CONF = pathlib.Path(os.environ.get("HOMELAB_CONF", "~/.config/homelab")).expanduser()
 DONE = ("done", "failed", "refused", "cancelled", "not accepted")
@@ -33,6 +33,16 @@ def safe(x):
 def git(*a):
     p = subprocess.run(["git", *a], capture_output=True, text=True)
     return p.stdout.strip() if p.returncode == 0 else ""
+def clean_copy(rev, folder):
+    """(commit, environment) for Git commands in `folder`, an empty repository that borrows this one's objects. Git runs programs that a
+    repository's own settings name (hooks, filters); an agent can write those settings, and this tool runs outside the agent's sandbox."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,200}", rev): return None, None   # a branch, a tag or a commit, no expressions
+    ask = lambda *a: subprocess.run(["git", "rev-parse", *a], capture_output=True, text=True).stdout.strip()
+    found, objects = ask("--verify", "--end-of-options", rev).split("\n")[-1], ask("--path-format=absolute", "--git-path", "objects")
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1"}
+    subprocess.run(["git", "init", "-q", "--bare", "--template=", folder], env=env, capture_output=True)
+    env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = objects
+    return subprocess.run(["git", "rev-parse", "--verify", "-q", f"{found}^{{commit}}"], cwd=folder, env=env, capture_output=True, text=True).stdout.strip() if found else "", env
 def read(i):
     if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{12}", i): sys.exit("homelab: bad request number")
     try: return json.loads((BOX / f"{i}.json").read_text())
@@ -95,9 +105,11 @@ def ask(do, a):
     if not r["project"]: sys.exit("homelab: which project? use --project NAME")
     BOX.mkdir(parents=True, exist_ok=True, mode=0o700)
     if do != "ask" or "commit" in o:
-        r["commit"] = git("rev-parse", "--verify", (o.get("commit") or "HEAD") + "^{commit}") or sys.exit("homelab: no such commit here")
-        ref = f"refs/homelab/{r['id']}"; git("update-ref", ref, r["commit"])
-        p = subprocess.run(["git", "bundle", "create", "-q", str(BOX / f"{r['id']}.bundle"), ref], capture_output=True, text=True); git("update-ref", "-d", ref)
+        with tempfile.TemporaryDirectory(prefix="homelab-") as t:
+            commit, env = clean_copy(o.get("commit") or "HEAD", t)
+            r["commit"] = commit or sys.exit("homelab: no such commit here; --commit takes a branch, a tag or a commit")
+            ref = f"refs/homelab/{r['id']}"; subprocess.run(["git", "update-ref", ref, commit], cwd=t, env=env, capture_output=True)
+            p = subprocess.run(["git", "bundle", "create", "-q", str((BOX / f"{r['id']}.bundle").absolute()), ref], cwd=t, env=env, capture_output=True, text=True)
         if p.returncode: sys.exit(f"homelab: could not pack the code: {p.stderr.strip()[-200:]}")
     rec = {"request": r, "state": "waiting to be sent"}; write(rec)
     if not send(rec): print(f"{r['id']}: the homelab squad's machine does not answer now; it will be sent by itself"); return 0
@@ -106,6 +118,7 @@ def ask(do, a):
 
 def main(a):
     if not a or a[0] in ("-h", "--help", "help"): print(__doc__.strip()); return 0
+    if a[0] in ("ask", "deploy", "test-on-homelab") and os.environ.get("SQUAD_NO_NETWORK"): sys.exit("homelab: this task is marked sensitive and has no network; your Lead can ask")
     if a[0] in ("ask", "deploy", "test-on-homelab"): return ask(a[0], a[1:])
     if a[0] == "sync": return sync()
     if a[0] == "status" and len(a) == 1:

@@ -4,10 +4,10 @@
   lab run [options] -- COMMAND     new container, copy the code in, run COMMAND, remove the container
       --project P     lab project (default: the Git repository's name)
       --image I       default images:ubuntu/24.04
-      --commit REV    copy this commit (default HEAD); --no-code copies nothing
+      --commit REV    copy this branch, tag or commit (default HEAD); --no-code copies nothing
       --setup CMD     run first, as root (for example: apt-get install -y python3-venv)
       --docker        install Docker first
-      --get PATH      afterwards copy PATH out of the container into ./lab-out/
+      --get PATH      afterwards copy PATH out of the container into ./lab-out/ (files and folders, no links, at most 1 GB)
       --cores N --memory GiB --disk GiB     default 1, 1, 7; the project has its own total limits
       --timeout MIN   default 30, at most 60
       --keep          leave the container running (it is removed after 24 hours)
@@ -19,7 +19,7 @@ The code arrives in /work and COMMAND runs there with `bash -c`. Exit code = the
 For anything else use Incus itself: incus --project P list lab:
 Never put real passwords, tokens or keys in the lab.
 """
-import argparse, os, pathlib, re, secrets, signal, subprocess, sys, time
+import argparse, os, pathlib, re, secrets, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time
 R = "lab:"
 
 def sh(*a, **k): return subprocess.run(list(a), **k)
@@ -37,24 +37,75 @@ def project(given):
     if not re.fullmatch(r"[a-z][a-z0-9-]{1,40}", given): sys.exit("lab: which project? use --project NAME")
     return given
 
+def clean_copy(rev, folder):
+    """(commit, environment) for Git commands in `folder`, an empty repository that borrows this one's objects. Git runs programs that a
+    repository's own settings name (hooks, filters); an agent can write those settings, and this tool runs outside the agent's sandbox."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,200}", rev): return None, None   # a branch, a tag or a commit, no expressions
+    ask = lambda *a: subprocess.run(["git", "rev-parse", *a], capture_output=True, text=True).stdout.strip()
+    found, objects = ask("--verify", "--end-of-options", rev).split("\n")[-1], ask("--path-format=absolute", "--git-path", "objects")
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1"}
+    subprocess.run(["git", "init", "-q", "--bare", "--template=", folder], env=env, capture_output=True)
+    env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = objects
+    return subprocess.run(["git", "rev-parse", "--verify", "-q", f"{found}^{{commit}}"], cwd=folder, env=env, capture_output=True, text=True).stdout.strip() if found else "", env
+
+def fetch(p, name, path):
+    """Copy one file or folder out. The container's files and the folder we are in are both someone else's: no links, and nothing is written through one."""
+    src = os.path.normpath(os.path.join("/work", path)).lstrip("/"); base = os.path.basename(src)
+    if base in ("", ".", ".."): return "name a file or folder"
+    try: os.mkdir("lab-out")
+    except FileExistsError: pass
+    try: out = os.open("lab-out", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError: return "./lab-out is not a normal folder"
+    tmp = f".new-{secrets.token_hex(8)}"; os.mkdir(tmp, 0o700, dir_fd=out); new = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=out)
+    g = subprocess.Popen(["incus", "--project", p, "exec", "-T", R + name, "--", "tar", "-C", "/" + os.path.dirname(src), "-cf", "-", "--", base], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    n = size = skipped = 0
+    try:
+        t = tarfile.open(fileobj=g.stdout, mode="r|")
+        for m in t:
+            parts = m.name.split("/"); n += 1; size += m.size
+            if n > 50_000 or size > 10**9: return "more than 1 GB or 50,000 files"
+            if not (m.isreg() or m.isdir()): skipped += 1; continue
+            if parts[0] != base or any(x in ("", ".", "..") for x in parts): return "unexpected names"
+            d = os.dup(new)   # one folder at a time, each opened without following a link
+            try:
+                for x in parts if m.isdir() else parts[:-1]:
+                    try: os.mkdir(x, 0o755, dir_fd=d)
+                    except FileExistsError: pass
+                    nd = os.open(x, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=d); os.close(d); d = nd
+                if m.isreg():
+                    with os.fdopen(os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755 if m.mode & 0o100 else 0o644, dir_fd=d), "wb") as f: shutil.copyfileobj(t.extractfile(m), f)
+            finally: os.close(d)
+        if not n or g.wait(): return "it is not there"
+        try: os.rename(base, f"{tmp}.old", src_dir_fd=out, dst_dir_fd=out)
+        except FileNotFoundError: pass
+        os.rename(base, base, src_dir_fd=new, dst_dir_fd=out)
+        if skipped: print(f"lab: {skipped} links or special files in {path} were not copied", file=sys.stderr)
+    except (tarfile.TarError, OSError) as e: return f"{type(e).__name__}"
+    finally:
+        g.kill(); os.close(new)
+        for x in (tmp, f"{tmp}.old"):
+            try: shutil.rmtree(x, dir_fd=out) if stat.S_ISDIR(os.stat(x, dir_fd=out, follow_symlinks=False).st_mode) else os.unlink(x, dir_fd=out)
+            except OSError: pass
+        os.close(out)
+
 def run(a):
     if not a.command: sys.exit("lab: nothing to run; put the command after --")
     p, name = project(a.project), f"t-{secrets.token_hex(4)}"
     rev = None
     if not a.no_code:
-        rev = must(sh("git", "rev-parse", "--verify", f"{a.commit}^{{commit}}", capture_output=True), "reading the commit").stdout.decode().strip()
-        if a.commit == "HEAD" and sh("git", "status", "--porcelain", capture_output=True).stdout: print("lab: uncommitted changes are not included", file=sys.stderr)
+        bare = tempfile.TemporaryDirectory(prefix="lab-"); rev, env_git = clean_copy(a.commit, bare.name)
+        if not rev: sys.exit("lab: no such commit here; --commit takes a branch, a tag or a commit")
     for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, lambda *_: sys.exit(143))
     code, made = 1, False
     try:
         must(incus(p, "launch", a.image, R + name, "-q", "-c", f"limits.cpu={a.cores}", "-c", f"limits.memory={a.memory}GiB",
                    "-d", f"root,size={a.disk}GiB", capture_output=True), "creating the container"); made = True
-        print(f"lab: container {name} in project {p}" + (f", commit {rev[:12]}" if rev else ""), file=sys.stderr)
+        print(f"lab: container {name} in project {p}" + (f", commit {rev[:12]}; uncommitted changes are not included" if rev else ""), file=sys.stderr)
         must(incus(p, "exec", R + name, "--", "sh", "-c", "for i in $(seq 60); do getent hosts archive.ubuntu.com >/dev/null && exit 0; sleep 1; done; exit 1",
                    capture_output=True), "waiting for the network")
         must(incus(p, "exec", R + name, "--", "mkdir", "-p", "/work", capture_output=True), "preparing /work")
         if rev:
-            g = subprocess.Popen(["git", "archive", "--format=tar", rev], cwd=sh("git", "rev-parse", "--show-toplevel", capture_output=True, text=True).stdout.strip(), stdout=subprocess.PIPE)
+            g = subprocess.Popen(["git", "archive", "--format=tar", rev], cwd=bare.name, env=env_git, stdout=subprocess.PIPE)
             must(incus(p, "exec", R + name, "--", "tar", "-x", "-C", "/work", "--no-same-owner", stdin=g.stdout, stderr=subprocess.PIPE), "copying the code")
             if g.wait(): sys.exit("lab: copying the code failed")
         env = ["--env", "DEBIAN_FRONTEND=noninteractive", "--env", "HOME=/root", "--env", f"LAB_COMMIT={rev or ''}"]
@@ -65,9 +116,8 @@ def run(a):
             code = incus(p, "exec", "-T", R + name, "--cwd", "/work", *env, "--", "timeout", "-k", "10", str(left), "bash", "-c", cmd).returncode
             if code and what == "setup": print(f"lab: setup failed (exit {code})", file=sys.stderr); return code
         for path in a.get or []:
-            pathlib.Path("lab-out").mkdir(exist_ok=True)
-            if incus(p, "file", "pull", "-r", R + name + "/" + os.path.normpath(os.path.join("/work", path)).lstrip("/"), "lab-out/", capture_output=True).returncode:
-                print(f"lab: could not copy {path}", file=sys.stderr)
+            why = fetch(p, name, path)
+            if why: print(f"lab: could not copy {path}: {why}", file=sys.stderr)
         return code
     finally:
         if a.keep: print(f"lab: kept {name}; remove it with: lab rm {name} --project {p}", file=sys.stderr)
@@ -89,6 +139,7 @@ def main():
         if n == "exec": s.add_argument("command", nargs="+")
     argv = sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help", "help"): print(__doc__.strip()); return 0
+    if os.environ.get("SQUAD_NO_NETWORK"): sys.exit("lab: this task is marked sensitive and has no network; the lab is not for it")
     tail = []
     if "--" in argv: i = argv.index("--"); argv, tail = argv[:i], argv[i + 1:]
     if tail and argv[0] == "exec": argv += ["x"]

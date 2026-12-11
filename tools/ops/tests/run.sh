@@ -38,7 +38,7 @@ wipe; run vm-create vm-test-01 $P; R=$(rid); approve "$R"; onops touch -d '2 hou
 wipe; run vm-create vm-test-01 $P; R=$(rid); approve "$R"; onops chown opsbroker "/var/lib/ops-approvals/$R"; run vm-create vm-test-01; has "approval not from root" "not owned by root"
 # --- ops-approve on the Mac (real script, stand-in ssh)
 wipe; run vm-create vm-test-01 "purpose=Coding projects, general"; R=$(rid)
-OUT=$(echo no | ./ops-approve "$R" 2>&1); has "shows size" "4 cores, 8 GiB memory, 60 GiB disk"; has "shows purpose" "for:       Coding projects, general"; has "no means no" "not approved"
+OUT=$(echo no | ./ops-approve "$R" 2>&1); has "shows size" "4 cores, 8 GiB memory, 60 GiB disk"; has "shows purpose" 'for:       "Coding projects, general"'; has "no means no" "not approved"
 run vm-create vm-test-01; has "still waiting" "PENDING"
 onops cp "/var/lib/opsbroker/pending/$R.json" /tmp/r; onops sed -i 's/general/evil/' "/var/lib/opsbroker/pending/$R.json"; OUT=$(echo yes | ./ops-approve "$R" 2>&1); has "swapped purpose" "does not match its own hash"
 onops bash -c "cat /tmp/r | sed 's/cores=4/cores=8/' >/var/lib/opsbroker/pending/$R.json"; OUT=$(echo yes | ./ops-approve "$R" 2>&1); has "edited plan" "does not match its own hash"
@@ -73,6 +73,7 @@ run vm-home vm-test-01 --check; has "home check" "newest release rel/2026.12.10"
 run destroy 120; has "destroy asks" "PENDING"
 OUT=$(grep -c . <(ctl state | jq -c '.data.ts_req|select(.capabilities.devices.create=={"reusable":false,"ephemeral":false,"preauthorized":true,"tags":["tag:workbox"]})')); is "one-time tagged key request" "$OUT" "$(ctl state | jq '.data|has("ts_req")|if . then 1 else 0 end')"
 # --- agents: the same software on the ops VM
+for f in hc herdr-core; do docker cp -qL p15:/home/dev/.local/bin/$f "$W/$f" && docker cp -q "$W/$f" ops:/usr/local/bin/$f; done; onops chmod 755 /usr/local/bin/hc /usr/local/bin/herdr-core  # the real ops VM has Herdr
 OUT=$(./agents --check 2>&1); has "agents check" "newest release rel/2026.12.10"; is "agents check changes nothing" "$(onops ls /home/dev/squad-config 2>/dev/null | wc -l | tr -d ' ')" 0
 OUT=$(./agents 2>&1); has "agents" "squad: rel/2026.12.10, smoke test passed"; has "agents signature" "signature is mine"
 is "agents: no browser, no stored token" "$(onops bash -c 'ls -d /home/dev/.cache/ms-playwright 2>/dev/null; grep -rlF github_pat_DUMMYSECRET /home/dev /var/log/ops-newvm.log 2>/dev/null' | wc -l | tr -d ' ')" 0
@@ -126,6 +127,15 @@ OUT=$(as pve-read /pools/managed -X 2>&1); has "pve-read takes one path" "cannot
 OUT=$(./install --check 2>&1); is "check finds nothing" "$(grep -cE 'differs|missing|NOT ok' <<<"$OUT")" 0; [ "$(grep -c '^ok' <<<"$OUT")" -gt 12 ] || has "check" "more lines"
 onops sh -c 'echo "# x" >>/usr/local/bin/ops-apply'; OUT=$(./install --check 2>&1); has "check sees a change" "differs  /usr/local/bin/ops-apply"; ./install >/dev/null
 OUT=$(./install --undo 2>&1); has "undo" "restored"; OUT=$(./install --check 2>&1); has "undo brought the older file back" "differs  /usr/local/bin/ops-apply"; ./install >/dev/null; ./install --check >/dev/null; is "installed again" "$?" 0
+python3 - tests/rig/settings.json >"$W/s2.json" <<'PY'
+import json,sys; s=json.load(open(sys.argv[1])); s["ops"]["protected"].append(250); print(json.dumps(s))
+PY
+HOMELAB_SETTINGS=$W/s2.json ./install >/dev/null; HOMELAB_SETTINGS=$W/s2.json ./install --undo >/dev/null 2>&1; is "undo keeps a VM protected" "$(onops grep -c 250 /etc/ops/homelab.json)" 1; ./install >/dev/null
+# --- a limit on file size, damaged files, false lines
+wipe; ctl vm '{"vmid":200,"name":"svc","pool":"managed","status":"running"}' >/dev/null
+OUT=$(onops bash -c 'ulimit -f 0; setpriv --reuid opsbroker --regid opsbroker --clear-groups /usr/local/bin/ops-apply reboot 200' 2>&1); has "file size limit" "refusing"; OUT=$(onops bash -c 'ulimit -f 0; setpriv --reuid opsbroker --regid opsbroker --clear-groups /usr/local/bin/ops-apply snapshot 200 ab' 2>&1); has "no change without a log line" "refusing"
+onops bash -c ': >/var/lib/opsbroker/pending/000000000000.json'; run reboot 200; has "a damaged file does not stop the others" "PENDING"; run pending; has "pending with a damaged file" "reboot 200"; onops rm /var/lib/opsbroker/pending/000000000000.json
+run set 200 "description=x                    cores: stay at 2"; has "no columns in free text" "not allowed"; run set 200 "description=my server"; has "free text in quotes" '-> "my server"'
 # --- cleanup path and secrets
 wipe; run vm-create vm-test-01 $P; approve "$(rid)"; run vm-create vm-test-01; has "made again" "is ready"; run destroy 120
  R=$(onops bash -c 'grep -l destroy /var/lib/opsbroker/pending/*.json | tail -1 | xargs basename' | cut -d. -f1); ctl vm "$(ctl state | jq -c '.data.vms["120"]|.status="stopped"')" >/dev/null

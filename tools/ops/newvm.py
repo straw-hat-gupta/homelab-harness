@@ -30,7 +30,7 @@ NODE_RESERVE = 4096                              # MiB the node keeps free
 TAG = "tag:workbox"
 
 SPEC = {
-    "purpose": (r"^[A-Za-z0-9][A-Za-z0-9 .,()/-]{2,79}\Z", None),  # one line of plain words, shown for approval
+    "purpose": (r"^(?!.*  )[A-Za-z0-9][A-Za-z0-9 .,()/-]{2,79}\Z", None),  # one line of plain words, shown for approval
     "cores": (r"^[1-9]$", "4"), "memory": (r"^[1-9][0-9]{3,4}$", "8192"), "disk": (r"^[1-9][0-9]{1,2}$", "60"),
 }
 RE_VM = re.compile(r"^[a-z][a-z0-9-]{1,30}[a-z0-9]$")
@@ -154,7 +154,7 @@ def plan_lines(args):
     pargs, v = parse_plan(args[0], args[1:])
     if pargs != args:
         raise Err("the request is not a plan this version makes; refusing")
-    return [f"make a new workbox: {args[0]} on {NODE}", f"for:       {v['purpose']}",
+    return [f"make a new workbox: {args[0]} on {NODE}", f"for:       \"{v['purpose']}\"",
             f"size:      {v['cores']} cores, {int(v['memory']) / 1024:g} GiB memory, {v['disk']} GiB disk"]
 
 

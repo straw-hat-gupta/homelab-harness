@@ -27,7 +27,7 @@ gexec() {  # run a bash snippet in the guest as root, print its stdout, fail on 
 }
 
 if [[ ${1:-} == "--list" ]]; then
-  gexec 'cd /var/lib/opsbroker/pending 2>/dev/null || { echo none; exit 0; }; for f in *.json; do [ -e "$f" ] || { echo none; exit 0; }; python3 -c "import json,sys; r=json.load(open(sys.argv[1])); r[\"used\"] or print(\"\".join(c if c.isprintable() else \"?\" for c in \" \".join([r[\"id\"], r[\"action\"], *r[\"args\"], \"by\", r[\"requested_by\"]])))" "$f"; done'
+  gexec 'cd /var/lib/opsbroker/pending 2>/dev/null || { echo none; exit 0; }; for f in *.json; do [ -e "$f" ] || { echo none; exit 0; }; python3 -I -c "import json,sys; r=json.load(open(sys.argv[1])); r[\"used\"] or print(\"\".join(c if c.isprintable() else \"?\" for c in \" \".join([r[\"id\"], r[\"action\"], *r[\"args\"], \"by\", r[\"requested_by\"]])))" "$f"; done'
   exit 0
 fi
 

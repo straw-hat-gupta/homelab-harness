@@ -1,0 +1,19 @@
+[Unit]
+Description=Homelab request desk: one door on the Tailscale address, a few connections per machine
+StartLimitIntervalSec=0
+
+[Socket]
+ListenStream=@ADDRESS@:@PORT@
+# The address may come later than this socket at boot.
+FreeBind=yes
+Accept=yes
+# Counted by systemd for every connection, also one that signs in and then does nothing.
+MaxConnectionsPerSource=4
+MaxConnections=24
+# Many connections in a short time may not switch the socket off.
+TriggerLimitIntervalSec=0
+IPAddressDeny=any
+IPAddressAllow=100.64.0.0/10
+
+[Install]
+WantedBy=sockets.target

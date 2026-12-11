@@ -19,6 +19,7 @@ set -euo pipefail
 [ "$(hostname)" = "$VM_NAME" ] || { echo "this is $(hostname), not $VM_NAME" >&2; exit 1; }
 . ./common.sh
 [ "$1" = 1 ] || { touch "$LOG"; chmod 600 "$LOG"; packages; ok "base software"; }
-. ./vm-home.sh
+D=$PWD; cd /   # the squad's user may not enter this folder
+. "$D/vm-home.sh"
 VM
 LIMIT=1800 on_vm "$CHECK"

@@ -7,7 +7,7 @@ A workbox sends a request over SSH to the ops VM and gets an answer. Its key can
 | `homelab` | workbox | `ask`, `deploy`, `test-on-homelab`, `status`, `result`, `cancel`; a timer runs `sync` every two minutes |
 | `desk` | ops VM, account `desk` | Receives, checks and stores requests; the homelab squad reads and answers them |
 | `desk-notify` | ops VM, the squad's user | Tells the Lead once about each new request |
-| `sshd_config`, `desk-sshd.service` | ops VM | A second SSH server, on the Tailscale address only |
+| `sshd_config`, `desk-sshd.socket`, `desk-sshd@.service` | ops VM | A second SSH server, on the Tailscale address only; one process per connection, at most 4 connections per machine |
 | `homelab-lead.service` | ops VM | Starts the Lead again after a restart, unless its Space was stopped on purpose |
 | `install`, `client-install` | Mac | Install, `--check`, `--undo` |
 
@@ -20,7 +20,7 @@ A workbox sends a request over SSH to the ops VM and gets an answer. Its key can
 
 The network must allow the workbox to reach the ops VM on `ops.desk_port`. A new project, or more rights for one, is a change in the settings file and `tools/desk/install`.
 
-`tools/desk/install --undo` goes back one version, after the first install to no desk at all. Requests, the host key and the account stay.
+`tools/desk/install --undo` puts the programs back one version, after the first install to no desk at all. The list of machines, keys and rights is always the one in the settings file now. Requests, the host key and the account stay.
 
 ## What protects it
 

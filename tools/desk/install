@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")"; . ../ops/installer.sh
 PORT=$(cfg ops.desk_port); U=$(python3 "$CFG" ops | python3 -c 'import json,sys; print(json.load(sys.stdin)["user"])')
 [[ $PORT =~ ^[0-9]{4,5}$ && $PORT -ge 1024 && $PORT -le 65535 ]] || die "bad ops.desk_port"
-cp desk desk-notify sshd_config ./*.service on-vm.sh ../ops/on-vm-lib.sh "$T/"
+cp desk desk-notify sshd_config ./*.service ./*.socket on-vm.sh ../ops/on-vm-lib.sh "$T/"
 python3 "$CFG" desk >"$T/desk.json"; python3 "$CFG" keys "/usr/local/lib/desk/desk serve" >"$T/keys"
 printf 'U=%s PORT=%s\n' "$U" "$PORT" >"$T/values"
 printf '#!/bin/sh\n# desk: requests from other squads; desk --help\nexec sudo -n -u desk /usr/local/lib/desk/desk "$@"\n' >"$T/wrapper"

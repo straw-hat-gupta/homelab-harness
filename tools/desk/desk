@@ -17,11 +17,11 @@ BELL = ROOT / "bell/new"                      # empty file, touched for each new
 ACTIONS = ("ask", "deploy", "test-on-homelab")
 FIELDS = {"id": r"[0-9]{8}-[0-9a-f]{12}", "project": r"[a-z][a-z0-9-]{1,40}", "space": r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}", "action": "|".join(ACTIONS)}
 TEXT = {"what": 6000, "check": 3000, "expect": 2000, "cleanup": 1000}
-MAX_HEAD, MAX_BUNDLE, MAX_ANSWER, MAX_OPEN, MAX_DAY, KEEP_DAYS = 200_000, 50 * 2**20, 5 * 2**20, 5, 40, 30
+MAX_HEAD, MAX_BUNDLE, MAX_ANSWER, MAX_OPEN, MAX_DAY, KEEP_DAYS = 200_000, 50 * 2**20, 200_000, 5, 40, 30
 MAX_SENDERS, MIN_FREE = 2, 2 * 2**30   # messages read at once per machine; bytes the disk keeps free
 OPEN = ("queued", "taken", "needs-approval")
 # Each pattern covers the whole secret, so that removing it from an answer leaves nothing of it behind.
-SECRET = re.compile(r"""(?<![A-Za-z0-9])(?:github_pat_\w{20,}|gh[pousr]_\w{30,}|sk-[A-Za-z0-9_-]{20,}|tskey-[\w-]{8,}|xox[a-z]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{20,}\.[\w-]{20,}\.[\w-]*)
+SECRET = re.compile(r"""(?<![A-Za-z0-9])(?:github_pat_\w{20,}|gh[pousr]_\w{30,}|sk-[A-Za-z0-9_-]{20,}|tskey-[\w-]{8,}|xox[a-z]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{20,1000}\.[\w-]{20,8000}\.[\w-]{0,2000})
   |PVEAPIToken=\S+|-----BEGIN\ [A-Z ]{0,40}PRIVATE\ KEY.*?(?:-----END[^\n]{0,60}|\Z)
   |(?i:\bBearer\s{1,9}[\w.~+/-]{16,}|(?:password|passwd|secret|token|api_?key)["']?\s{0,9}[=:]\s{0,9}["']?[^\s<*"']{8,})""", re.X | re.S)
 
@@ -156,10 +156,14 @@ def squad(a, answer=b""):
     if a[0] == "answer":
         st = status(a)
         if s["state"] not in OPEN: raise No(f"it is already {s['state']}")
-        t = clean(answer[:MAX_ANSWER].decode(errors="replace"))
-        if not t.strip(): raise No("the answer is empty")
-        put(f, SECRET.sub("[removed: looked like a secret]", t).encode()); move(s, st); return "ok\n"
+        put(f, answer); move(s, st); return "ok\n"
     raise No("unknown command; see desk --help")
+def wording(raw):
+    """The answer as it is stored. Done before the desk is locked, and with a size limit, so it cannot hold up the others."""
+    if len(raw) > MAX_ANSWER: raise No(f"the answer is too long (at most {MAX_ANSWER // 1000} KB); send the part that matters")
+    t = clean(raw.decode(errors="replace"))
+    if not t.strip(): raise No("the answer is empty")
+    return SECRET.sub("[removed: looked like a secret]", t).encode()
 def status(a):
     st = a[3] if len(a) == 4 and a[2] == "--status" else ""
     if st not in ("done", "failed", "refused", "needs-approval"): raise No("--status done|failed|refused|needs-approval")
@@ -199,7 +203,9 @@ def main(a):
     if a[0] == "serve": return net(a)
     try:
         text = b""
-        if a[0] == "answer": status(a); text = sys.stdin.buffer.read(MAX_ANSWER + 1)
+        if a[0] == "bundle" and sys.stdout.isatty(): raise No("that is a file, not text; send it to one: desk bundle ID > FILE")
+        if a[0] == "answer": status(a); text = wording(sys.stdin.buffer.read(MAX_ANSWER + 1))
+        signal.alarm(60)   # nobody holds the desk longer
         with open(ROOT / ".lock", "w") as l: fcntl.flock(l, fcntl.LOCK_EX); tidy(); out = squad(a, text)
         sys.stdout.buffer.write(out if isinstance(out, bytes) else out.encode()); return 0
     except No as e: print(f"desk: {e}", file=sys.stderr); return 1

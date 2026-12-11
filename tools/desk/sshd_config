@@ -1,5 +1,4 @@
-# The request desk's own SSH server. Filled in by tools/desk/install. The normal SSH server of this VM is not involved.
-ListenAddress @ADDRESS@:@PORT@
+# The request desk's own SSH server, started by desk-sshd.socket for each connection. Filled in by tools/desk/install. The normal SSH server of this VM is not involved.
 HostKey /etc/desk/ssh_host_ed25519_key
 PidFile none
 AllowUsers desk
@@ -20,8 +19,6 @@ PermitUserEnvironment no
 LoginGraceTime 15
 MaxAuthTries 3
 MaxSessions 1
-MaxStartups 6:50:20
-PerSourceMaxStartups 4
 ClientAliveInterval 30
 ClientAliveCountMax 4
 LogLevel VERBOSE

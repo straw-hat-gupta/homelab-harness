@@ -14,7 +14,7 @@ import json,sys; p,k=sys.argv[1:]; s=json.load(open(p)); s["machines"]["vm-workb
 PY
 }
 docker exec p15 bash -c 'loginctl enable-linger dev; userdel -f desk 2>/dev/null; rm -rf /home/dev/.config/homelab /home/dev/.local/state/homelab /home/dev/demo /home/dev/other'; sleep 2
-root 'systemctl stop desk-sshd; rm -rf /root/ops-backups/desk /etc/desk /var/lib/desk /home/dev/.local/state/desk-notify /home/dev/.local/bin /home/dev/.local/state/squad /home/dev/notes /home/dev/up /home/dev/lead' >/dev/null
+root 'systemctl stop desk-sshd.socket; rm -rf /root/ops-backups/desk /etc/desk /var/lib/desk /home/dev/.local/state/desk-notify /home/dev/.local/bin /home/dev/.local/state/squad /home/dev/notes /home/dev/up /home/dev/lead' >/dev/null
 
 # --- install, then the workbox, then its key
 OUT=$(./install 2>&1); has "installs" "for 0 machine(s)"; OUT=$(./install --check 2>&1); is "check is clean" "$(grep -cE 'differs|missing|NOT ok' <<<"$OUT")" 0; has "check" "nowhere else"
@@ -61,6 +61,15 @@ OUT=$(box 'cd demo; homelab ask "$(echo c2VuZCBldmlsIHRleHQ= | base64 -d)"'); N=
 op 'touch lead' >/dev/null; until_ok "op 'cat notes' | grep -q $N"; OUT=$(op cat notes); has "the Lead is told" "t2 New homelab request $N: project demo, action ask. Read it with: desk show $N"; is "no text of the request in it" "$(grep -c evil <<<"$OUT")" 0
 op 'systemctl --user restart desk-notify' >/dev/null; sleep 8; is "told once" "$(op cat notes | grep -c "$N")" 1
 
+# --- one sender may not shut the door for others, and one answer may not hold the desk
+box 'for i in $(seq 35); do (timeout 60 ssh -F ~/.config/homelab/ssh_config -N desk >/dev/null 2>&1 &) ; done' >/dev/null; sleep 6
+is "idle connections are limited" "$(root "systemctl list-units --plain --no-legend 'desk-sshd@*' | wc -l" | tr -d ' ')" 4
+A=$(root "hostname -I | tr ' ' '\n' | grep ^100 | head -1"); OUT=$(root "timeout 5 bash -c 'exec 3<>/dev/tcp/$A/2222; head -c 7 <&3'"); is "another machine still gets in" "$OUT" "SSH-2.0"
+docker exec p15 pkill -u dev -x ssh; sleep 2; OUT=$(box homelab status $D); has "and so does this one afterwards" "done"
+SECONDS=0; OUT=$(op "python3 -c 'print(\"-eyJ\"*49000)' | desk answer $N --status needs-approval; desk list"); has "a hostile answer" "needs-approval"; is "does not hold the desk" "$((SECONDS<15))" 1
+OUT=$(op "head -c 300000 /dev/zero | tr '\\\\0' x | desk answer $N --status failed"); has "a very long answer" "too long"
+OUT=$(docker exec -t ops runuser -l dev -c "desk bundle $D" 2>&1); has "a bundle is not shown on a terminal" "send it to one"
+
 # --- the Lead after a reboot
 op 'cat >~/.local/bin/squad; chmod +x ~/.local/bin/squad' <<<$'#!/bin/sh\necho "$@" >>~/up' >/dev/null
 op 'systemctl --user start homelab-lead; cat up'  >"$W/u"; is "no Space, no start" "$(grep -c 'up --space' "$W/u")" 0
@@ -68,10 +77,12 @@ op 'mkdir -p ~/.local/state/squad/spaces/homelab; echo "{\"draining\": true}" >~
 op 'echo "{\"draining\": false}" >~/.local/state/squad/spaces/homelab/runtime.json; rm -f up' >/dev/null; root 'systemctl restart user@1000'; until_ok "op cat up | grep -q homelab"; OUT=$(op cat up); has "the Lead starts with the user session" "up --space homelab"
 
 # --- restarts, update, undo
-root 'systemctl restart desk-sshd' >/dev/null; sleep 2; OUT=$(box homelab result $D); has "after a restart of the desk" "it runs"; OUT=$(box 'cd demo; homelab ask again'); has "new request after the restart" "queued"
-root "ip addr del \$(hostname -I | tr ' ' '\n' | grep ^100)/24 dev eth0; systemctl restart desk-sshd --no-block; sleep 4; systemctl is-active desk-sshd; ip addr add $(root "hostname -I | tr ' ' '\n' | grep ^100")/24 dev eth0" >"$W/a"; has_wait=$(head -1 "$W/a"); is "waits for the Tailscale address" "$has_wait" activating; until_ok "root systemctl is-active desk-sshd"; OUT=$(box homelab status $D); has "comes up by itself" "done"
+root 'systemctl restart desk-sshd.socket' >/dev/null; sleep 2; OUT=$(box homelab result $D); has "after a restart of the desk" "it runs"; OUT=$(box 'cd demo; homelab ask again'); has "new request after the restart" "queued"
+root "ip addr del \$(hostname -I | tr ' ' '\n' | grep ^100)/24 dev eth0; systemctl restart desk-sshd.socket; sleep 2; systemctl is-active desk-sshd.socket; ip addr add $(root "hostname -I | tr ' ' '\n' | grep ^100")/24 dev eth0" >"$W/a"; has_wait=$(head -1 "$W/a"); is "ready before the Tailscale address is there" "$has_wait" active; OUT=$(box homelab status $D); has "comes up by itself" "done"
 OUT=$(./install 2>&1); has "update" "installed"; OUT=$(box homelab result $D); has "requests survive an update" "it runs"
 ./install --undo >/dev/null 2>&1; OUT=$(./install --check 2>&1); is "one step back is the same version" "$(grep -cE 'differs|missing|NOT ok' <<<"$OUT")" 0
+K="ssh-ed25519 $(printf 'B%.0s' $(seq 68))"; set_key "$K"; ./install >/dev/null 2>&1; ./install --undo >/dev/null 2>&1; is "undo does not bring back an old key" "$(root 'cat /etc/desk/keys' | grep -c "$K")" 1
+root 'rm -rf /etc/x /var/lib/desk/bell; mkdir /etc/x; ln -s /etc/x /var/lib/desk/bell' >/dev/null; ./install >/dev/null 2>&1; is "a link in the desk's folder gives nothing away" "$(root 'stat -c %U /etc/x')" root; root 'rm /var/lib/desk/bell' >/dev/null; ./install >/dev/null 2>&1; ./install --undo >/dev/null 2>&1
 OUT=$(./client-install vm-workbox-01 --undo 2>&1); has "client undo" "removed"; OUT=$(box 'ls .config/homelab .local/bin/homelab'); is "key gone" "$(grep -c desk_key <<<"$OUT")" 0
-while ./install --undo >/dev/null 2>&1; do :; done; OUT=$(root 'systemctl is-active desk-sshd; ls /etc/desk/keys /etc/ops/desk.json /etc/sudoers.d/desk /usr/local/bin/desk; ss -ltnH "sport = :2222" | wc -l; ls /var/lib/desk/requests | wc -l'); has "undone: stopped" "inactive"; is "undone: files gone" "$(grep -c 'No such file' <<<"$OUT")" 4; is "requests are kept" "$(tail -1 <<<"$OUT" | tr -d ' ')" 4
+while ./install --undo >/dev/null 2>&1; do :; done; OUT=$(root 'systemctl is-active desk-sshd.socket; ls /etc/desk/keys /etc/ops/desk.json /etc/sudoers.d/desk /usr/local/bin/desk; ss -ltnH "sport = :2222" | wc -l; ls /var/lib/desk/requests | wc -l'); has "undone: stopped" "inactive"; is "undone: files gone" "$(grep -c 'No such file' <<<"$OUT")" 4; is "requests are kept" "$(tail -1 <<<"$OUT" | tr -d ' ')" 4
 echo "passed $PASS, failed $FAIL"; [ $FAIL = 0 ]
