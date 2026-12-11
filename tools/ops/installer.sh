@@ -14,7 +14,7 @@ find_node() {
 }
 on_vm() {  # unpack $T on the VM and run its on-vm.sh as root: on_vm install|check|undo
   [[ -n ${NODE:-} ]] || find_node
-  ssh -o BatchMode=yes "$NODE" "qm guest exec $VMID --pass-stdin 1 --timeout 180 -- bash -c $(printf %q "set -e; d=\$(mktemp -d); trap 'rm -rf \"\$d\"' EXIT; tar -xzf - -C \"\$d\"; chown -R root:root \"\$d\"; cd \"\$d\"; bash ./on-vm.sh $1 </dev/null")" \
+  ssh -o BatchMode=yes "$NODE" "qm guest exec $VMID --pass-stdin 1 --timeout ${LIMIT:-180} -- bash -c $(printf %q "set -e; d=\$(mktemp -d); trap 'rm -rf \"\$d\"' EXIT; tar -xzf - -C \"\$d\"; chown -R root:root \"\$d\"; cd \"\$d\"; bash ./on-vm.sh $1 </dev/null")" \
     < <(COPYFILE_DISABLE=1 tar --no-xattrs -czf - -C "$T" .) |
     python3 -c 'import json,sys
 d=json.load(sys.stdin); c=lambda t: "".join(x for x in t if x=="\n" or x.isprintable())

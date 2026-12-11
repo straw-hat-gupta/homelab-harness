@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""project-add: give a project squad its place in the homelab. Runs on the owner's Mac; run it again to change something.
+
+  project-add NAME --on MACHINE [--may ask,deploy,test-on-homelab] [--repo OWNER/NAME]
+      the project's own area in the lab, its place at the homelab squad's request desk, and with --repo its code in ~/projects/NAME.
+      --may: what it may ask the homelab squad for (default for a new project: ask). Real changes still need the owner each time.
+  project-add NAME --on MACHINE --remove    take that away again. Its folder there and its test containers stay.
+  project-add --list
+
+It starts no squad. At the end it prints the command for that.
+"""
+import argparse, json, os, pathlib, re, shlex, subprocess, sys
+HERE = pathlib.Path(__file__).resolve().parent
+PATH = pathlib.Path(os.environ.get("HOMELAB_SETTINGS", "~/.config/homelab/settings.json")).expanduser()
+NAME, MAY = r"[a-z][a-z0-9-]{1,40}", ["ask", "deploy", "test-on-homelab"]
+LAB = {"containers": 4, "cores": 2, "memory": 4096, "disk": 30}
+
+def load(): return json.loads(PATH.read_text())
+def save(s):
+    t = PATH.with_suffix(".new"); t.touch(0o600); t.chmod(0o600); t.write_text(json.dumps(s, indent=2)); t.replace(PATH)
+
+def add(s, name, machine, may=None):
+    """The settings with the project in them. Changes only this project and this machine's list."""
+    s = json.loads(json.dumps(s))
+    if not re.fullmatch(NAME, name): raise ValueError("a project name has small letters, digits and -, and starts with a letter")
+    if machine not in s.get("machines", {}): raise ValueError(f"{machine} is not in the settings; machines: {', '.join(s.get('machines', {})) or 'none'}")
+    if may is not None and (not may or set(may) - set(MAY)): raise ValueError("--may takes " + ", ".join(MAY))
+    p = s.setdefault("projects", {}).setdefault(name, {"lab": dict(LAB), "may": ["ask"]})
+    if may is not None: p["may"] = [m for m in MAY if m in may]
+    have = s["machines"][machine].setdefault("projects", [])
+    if name not in have: have.append(name)
+    return s
+
+def remove(s, name, machine):
+    s = json.loads(json.dumps(s)); have = s.get("machines", {}).get(machine, {}).get("projects", [])
+    if name not in have: raise ValueError(f"{name} is not on {machine}")
+    if have == [name]: raise ValueError(f"{name} is the only project on {machine}; add another first, or use lab-connect and client-install with --undo")
+    have.remove(name)
+    if not any(name in m.get("projects", []) for m in s["machines"].values()): s["projects"].pop(name, None)
+    return s
+
+def tool(*a, show=True):
+    p = subprocess.run([str(HERE / a[0]), *a[1:]], text=True, capture_output=True, stdin=subprocess.DEVNULL)
+    if p.returncode: raise RuntimeError(f"{a[0]}: {(p.stderr or p.stdout).strip()[-500:]}")
+    if show: print("\n".join("  " + x for x in p.stdout.strip().splitlines() if not x.startswith("host-key ")))
+    return p.stdout
+
+def apply(machine):
+    s = load()
+    if s["machines"][machine].get("lab_certificate"): tool("lab/lab-build", "projects")
+    else: tool("lab/lab-connect", machine)
+    tool("desk/install")
+    if not load()["machines"][machine].get("desk_key"):
+        key = re.search(r"ssh-ed25519 [A-Za-z0-9+/]{68}", tool("desk/client-install", machine, show=False))
+        if not key: raise RuntimeError("the machine did not give its public key")
+        s = load(); s["machines"][machine]["desk_key"] = key[0]; save(s); tool("desk/install")
+
+def code(s, name, machine, repo):
+    if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo): raise ValueError("--repo takes OWNER/NAME")
+    host = f"{s['machines'][machine].get('user') or s['ops']['user']}@{machine}.{s['tailnet']}"
+    p = subprocess.run(["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, f"d=~/projects/{name}; [ -d $d/.git ] && echo there || GIT_TERMINAL_PROMPT=0 git clone -q {shlex.quote(f'https://github.com/{repo}.git')} $d"], text=True, capture_output=True)
+    if p.returncode: raise RuntimeError(f"{machine} cannot read {repo}. Give its GitHub token access to it, or run: vm-connect {machine} --github. Then run this again.")
+    print(f"  code: ~/projects/{name} on {machine}" + (" (was already there)" if "there" in p.stdout else ""))
+
+def main(argv):
+    if argv in (["-h"], ["--help"], []): print(__doc__.strip()); return 0
+    a = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    a.add_argument("name", nargs="?"); a.add_argument("--on"); a.add_argument("--may"); a.add_argument("--repo"); a.add_argument("--remove", action="store_true"); a.add_argument("--list", action="store_true")
+    a = a.parse_args(argv); s = load()
+    if a.list:
+        for m, v in s.get("machines", {}).items():
+            for p in v.get("projects", []): print(f"{p:<20} on {m:<20} may: {', '.join(s['projects'][p].get('may', [])) or 'nothing'}")
+        return 0
+    try:
+        if not a.name or not a.on: raise ValueError("give a project name and --on MACHINE")
+        new = remove(s, a.name, a.on) if a.remove else add(s, a.name, a.on, a.may.split(",") if a.may is not None else None)
+        save(new)
+        try: apply(a.on)
+        except RuntimeError:
+            if a.remove: save(s)   # nothing half removed
+            raise
+        if a.remove: print(f"removed {a.name} from {a.on}"); return 0
+        if a.repo: code(new, a.name, a.on, a.repo)
+    except (ValueError, RuntimeError) as e: print(f"project-add: {e}", file=sys.stderr); return 1
+    print(f"ok {a.name} on {a.on}; may ask the homelab squad for: {', '.join(new['projects'][a.name]['may'])}")
+    print(f"To start its squad, on {a.on}:  squad up --space {a.name} --project ~/projects/{a.name} --type coding --dry-run   (without --dry-run it starts)")
+    return 0
+if __name__ == "__main__": sys.exit(main(sys.argv[1:]))

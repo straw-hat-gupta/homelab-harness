@@ -18,18 +18,18 @@ for k in sys.argv[1].split("."): v=v.get(k) if isinstance(v,dict) else None
 if v is None and len(sys.argv)<3: sys.exit("settings: %s is missing"%sys.argv[1])
 print(sys.argv[2] if v is None else v)' "$@"
 }
-TAILNET=$(cfg tailnet) PVE=$(cfg proxmox_ssh) VMUSER=$(cfg ops.user)
+TAILNET=$(cfg tailnet) PVE=$(cfg proxmox_ssh) VMUSER=$(cfg ops.user) OPS=$(cfg ops.vmid)
 [[ $TAILNET =~ ^[a-z0-9.-]+$ && $PVE =~ ^[a-z][a-z0-9.-]*$ && $VMUSER =~ ^[a-z][a-z0-9_-]*$ ]] || { echo "settings: bad tailnet, proxmox_ssh or ops.user" >&2; exit 1; }
 FQDN=$NAME.$TAILNET
 T=$VMUSER@$FQDN
 mkdir -p ~/.ssh; touch ~/.ssh/known_hosts
 die() { echo "vm-connect: $*" >&2; exit 1; }
 
-# 1. Only VMs in pool `managed`, so a wrong name cannot touch another machine.
+# 1. Only VMs in pool `managed` and the ops VM itself, so a wrong name cannot touch another machine.
 read -r NODE VMID < <(ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$PVE" "pvesh get /cluster/resources --type vm --output-format json" |
   python3 -c 'import json,sys
 for r in json.load(sys.stdin):
-    if r.get("name")==sys.argv[1] and r.get("pool")=="managed" and not r.get("template"): print(r["node"], r["vmid"])' "$NAME") ||
+    if r.get("name")==sys.argv[1] and (r.get("pool")=="managed" or str(r.get("vmid"))==sys.argv[2]) and not r.get("template"): print(r["node"], r["vmid"])' "$NAME" "$OPS") ||
   die "no VM named $NAME in pool managed"
 [[ $NODE =~ ^[a-z][a-z0-9-]+$ && $VMID =~ ^[0-9]+$ ]] || die "unexpected answer from Proxmox"
 KEY=$(ssh -n -o BatchMode=yes "$NODE" "qm guest exec $VMID -- cat /etc/ssh/ssh_host_ed25519_key.pub" |
@@ -65,10 +65,12 @@ WHAT=$(printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$NEW" | "${S[@]}" 'set -e; umask 0
   if cmp -s "$f.new" "$f"; then rm "$f.new"; echo same; else
   n=$(PATH=$HOME/.local/bin:$PATH hc ls --json | jq ".terminals | length")
   mv "$f.new" "$f"
-  if [ "$n" = 0 ]; then sudo -n systemctl restart "user@$(id -u)"; echo new; else echo busy; fi; fi') || die "could not hand over the Claude token"
+  if [ "$n" = 0 ]; then echo new; else echo busy; fi; fi') || die "could not hand over the Claude token"
 unset NEW
+RESTART="qm guest exec $VMID --timeout 60 -- sh -c 'systemctl restart user@\$(id -u $VMUSER)'"   # as root through Proxmox: an agent user may have no sudo
 case $WHAT in
-  busy) echo "ok: Claude token saved. Terminals are open on $NAME, so agents use it after: sudo systemctl restart user@1000 (this closes them)";;
+  new) ssh -n -o BatchMode=yes "$NODE" "$RESTART" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("exitcode",1))' || die "the token is saved, but the user session did not restart"; echo "ok: Claude token";;
+  busy) echo "ok: Claude token saved. Terminals are open on $NAME, so agents use it after this VM restarts";;
   *) echo "ok: Claude token";;
 esac
 

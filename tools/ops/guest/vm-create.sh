@@ -17,33 +17,19 @@ base() {
   if command -v cloud-init >/dev/null; then cloud-init status --wait >>"$LOG" 2>&1 || [ $? = 2 ] || die "first-boot setup failed (cloud-init status)"; fi
   id "$U" >/dev/null 2>&1 || die "user $U does not exist; is the template right?"
   [ "$(hostname)" = "$VM_NAME" ] || quiet hostnamectl set-hostname "$VM_NAME"
-  local apt="apt-get -o DPkg::Lock::Timeout=600 -y -q" need="" p
+  local p
   install -d -m 0755 /etc/apt/keyrings
   . /etc/os-release
   if [ ! -s /etc/apt/sources.list.d/tailscale.list ]; then
     quiet curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
     quiet curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
   fi
-  if [ ! -s /etc/apt/sources.list.d/github-cli.list ]; then
-    quiet curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" >/etc/apt/sources.list.d/github-cli.list
-  fi
-  for p in openssh-server tailscale gh git jq ripgrep curl ca-certificates xz-utils build-essential python3-jsonschema python3-venv \
-           bubblewrap apparmor-utils apparmor-profiles libatomic1 unattended-upgrades; do
-    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "ok installed" || need="$need $p"
-  done
-  if [ -n "$need" ]; then quiet $apt update; quiet $apt install --no-install-recommends $need; fi
+  packages openssh-server tailscale build-essential unattended-upgrades
   ok "base software"
 
   # Keys only. No passwords, no root password login.
   printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin prohibit-password\n' >/etc/ssh/sshd_config.d/10-ops.conf
   quiet systemctl try-reload-or-restart ssh
-  # Codex's sandbox needs this Ubuntu profile
-  local prof=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
-  if aa-enabled -q 2>/dev/null && [ -f "$prof" ] && [ ! -f /etc/apparmor.d/bwrap-userns-restrict ]; then
-    cp "$prof" /etc/apparmor.d/; quiet apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
-  fi
-
   quiet loginctl enable-linger "$U"
   for p in 1 2 3 4 5 6 7 8 9 10; do [ -S "/run/user/$(id -u "$U")/bus" ] && break; sleep 1; done
   if ! as_sam sh -c 'command -v hc' >/dev/null; then

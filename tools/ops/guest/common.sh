@@ -21,3 +21,21 @@ only_one() {  # a request repeated by the network waits for the first one, then 
   touch "$LOG"; chmod 600 "$LOG"
   exec 9>/run/ops-newvm.lock; flock -w 2400 9 || die "another setup step is still running in this VM"
 }
+packages() {  # what agents and squad need on any machine, and the packages named here; skips what is there
+  local apt="apt-get -o DPkg::Lock::Timeout=600 -y -q" need="" p
+  export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+  install -d -m 0755 /etc/apt/keyrings
+  if [ ! -s /etc/apt/sources.list.d/github-cli.list ]; then
+    quiet curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" >/etc/apt/sources.list.d/github-cli.list
+  fi
+  for p in "$@" gh git jq ripgrep curl ca-certificates xz-utils python3-jsonschema python3-venv bubblewrap socat apparmor-utils apparmor-profiles libatomic1; do
+    dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "ok installed" || need="$need $p"
+  done
+  if [ -n "$need" ]; then quiet $apt update; quiet $apt install --no-install-recommends $need; fi
+  # Codex's sandbox needs this Ubuntu profile
+  local prof=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+  if aa-enabled -q 2>/dev/null && [ -f "$prof" ] && [ ! -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+    cp "$prof" /etc/apparmor.d/; quiet apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+  fi
+}

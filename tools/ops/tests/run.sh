@@ -72,6 +72,12 @@ rel "git update-ref refs/tags/rel/2027.01.03 \$(git rev-parse refs/tags/rel/2026
 run vm-home vm-test-01 --check; has "home check" "newest release rel/2026.12.10"
 run destroy 120; has "destroy asks" "PENDING"
 OUT=$(grep -c . <(ctl state | jq -c '.data.ts_req|select(.capabilities.devices.create=={"reusable":false,"ephemeral":false,"preauthorized":true,"tags":["tag:workbox"]})')); is "one-time tagged key request" "$OUT" "$(ctl state | jq '.data|has("ts_req")|if . then 1 else 0 end')"
+# --- agents: the same software on the ops VM
+OUT=$(./agents --check 2>&1); has "agents check" "newest release rel/2026.12.10"; is "agents check changes nothing" "$(onops ls /home/dev/squad-config 2>/dev/null | wc -l | tr -d ' ')" 0
+OUT=$(./agents 2>&1); has "agents" "squad: rel/2026.12.10, smoke test passed"; has "agents signature" "signature is mine"
+is "agents: no browser, no stored token" "$(onops bash -c 'ls -d /home/dev/.cache/ms-playwright 2>/dev/null; grep -rlF github_pat_DUMMYSECRET /home/dev /var/log/ops-newvm.log 2>/dev/null' | wc -l | tr -d ' ')" 0
+is "agents: user still has only ops-apply" "$(onops runuser -u dev -- sudo -n true 2>&1 | grep -c 'password is required')" 1
+OUT=$(./agents 2>&1); has "agents twice" "smoke test passed"; OUT=$(./agents --other 2>&1); has "agents bad option" "usage:"
 # --- vm-connect (real script, stand-in ssh, Keychain and Herdr)
 export HOME_REAL=$HOME; HOME=$(mktemp -d); export HOME
 docker exec p15 rm -f /home/dev/.config/environment.d/50-claude.conf

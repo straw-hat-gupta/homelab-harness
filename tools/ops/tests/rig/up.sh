@@ -20,7 +20,7 @@ rm -rf "$W/rel"; git clone -q --bare "$SQ" "$W/rel"; git -C "$W/rel" tag -l 'rel
 B=$(git -C "$SQ" rev-parse main)
 tag() { git -C "$W/rel" -c user.name=t -c user.email=t@t -c gpg.format=ssh -c "user.signingkey=$W/$2" tag -s -m "$1" "$1" "$B"; }
 tag rel/2026.12.10 sign
-docker cp -q "$W/rel" p15:/srv/rel; docker exec p15 bash -c 'chown -R dev:dev /srv/rel; git config --system url./srv/rel.insteadOf https://github.com/example/squad.git'
+for c in p15 ops; do docker cp -q "$W/rel" $c:/srv/rel; docker exec $c bash -c 'chown -R dev:dev /srv/rel; git config --system url./srv/rel.insteadOf https://github.com/example/squad.git'; done
 # the ops VM: what exists before the installer runs (the tokens), then the real installer
 docker exec ops bash -c 'for i in $(seq 30); do systemctl is-system-running 2>/dev/null | grep -qE "running|degraded" && break; sleep 1; done; apt-get install -y -qq socat iproute2 openssl openssh-server jq >/dev/null 2>&1; useradd -r -m -d /var/lib/opsbroker -s /usr/sbin/nologin opsbroker
  install -d -o root -g opsbroker -m 750 /etc/ops

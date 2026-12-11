@@ -8,6 +8,7 @@ The tools on the ops VM that hold the limited Proxmox token, and the owner's com
 | `pve-read` | ops VM | One GET from the Proxmox API with the read-only token |
 | `ops-approve` | Mac | Shows what one request will do and approves exactly that |
 | `vm-connect`, `owner-setup`, `squad-release` | Mac | Finish a new workbox; the owner's one-time secrets; sign a squad release |
+| `agents` | Mac | Puts Claude Code, Codex, the GitHub tool and the newest signed squad release on the ops VM itself |
 | `config.py` | Mac | Makes the VM's files from the private settings file |
 | `install` | Mac | Installs, compares (`--check`), goes back (`--undo`), copies the Mac commands (`--mac`) |
 
@@ -32,6 +33,10 @@ Needed once, in `/etc/ops` on the ops VM (owner `opsbroker`, mode 0400); `--chec
 3. The workbox template is in pool `managed`.
 4. `vm-ssh-keys.pub`: public keys of the owner's devices.
 5. `tailscale-oauth.json`, `squad-release.token`, `allowed_signers`: made by `owner-setup`.
+
+## The squad on the ops VM
+
+`./agents` installs or updates its software; `./agents --check` changes nothing. Then `vm-connect OPS-VM-NAME` hands over the Claude token and signs Codex in. Neither starts a squad: the owner does that with `squad up`.
 
 ## New workboxes
 

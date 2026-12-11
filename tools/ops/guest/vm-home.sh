@@ -104,7 +104,7 @@ if not d.get("hasCompletedOnboarding"):
     os.chmod(p + ".new", 0o600)
     os.replace(p + ".new", p)
 PY
-  node_browser
+  [ -z "$AGENT_BROWSER" ] || node_browser  # the ops VM has none
   as_sam ln -sfn "$CFG/current/bin/squad" "$H/.local/bin/squad"  # dangling until the first deploy below
   if [ "$(now_on)" != "$tag" ]; then
     quiet as_sam python3 "$SRC/tools/squad" deploy --release "$tag"
