@@ -5,6 +5,8 @@
   lab-build            create the VM if it is missing, write its firewall, install Incus and Tailscale
   lab-build projects   make the lab's projects, limits and machine keys match the settings
   lab-build join       print the link that adds it to the tailnet (the owner approves it in a browser)
+  lab-build clean      save the empty lab as snapshot `clean`, the state a reset returns to (refuses while containers exist)
+  lab-build rights     give the homelab squad's Proxmox token its narrow right: see, start, stop and reset this VM
   lab-build certificate   print the lab's public certificate, for lab-connect
   lab-build remove     stop and delete the VM and its pool (asks for the VM name)
 
@@ -104,6 +106,19 @@ def projects():
     if not mine(): sys.exit("run lab-build first")
     print(guest((HERE / "guest/projects.sh").read_text(), timeout=120, PROJECTS=json.dumps(S["projects"]), MACHINES=json.dumps(S["machines"])).strip())
 
+def clean():
+    if not mine(): sys.exit("run lab-build first")
+    if guest("incus list --all-projects -f csv | wc -l", timeout=30).strip() != "0": sys.exit("there are containers in the lab; nothing changed")
+    node(f"qm listsnapshot {ID} | grep -qw clean && qm delsnapshot {ID} clean >/dev/null; qm snapshot {ID} clean --description 'empty lab; after a reset run lab-build projects' >/dev/null")
+    print("ok snapshot clean")
+
+def rights():
+    """Only on the pool that holds this one VM. No changes, no console, no guest access, no delete."""
+    privs = "Pool.Audit,VM.Audit,VM.PowerMgmt,VM.Snapshot.Rollback"
+    node(f"pveum role list --output-format json | grep -q '\"OpsLab\"' && pveum role modify OpsLab --privs {privs} || pveum role add OpsLab --privs {privs}")
+    node(f"pveum acl modify /pool/{L['pool']} --users ops@pve --roles OpsLab && pveum acl modify /pool/{L['pool']} --tokens 'ops@pve!write' --roles OpsLab")
+    print(node(f"pveum user token permissions ops@pve write --path /vms/{ID}").strip())
+
 def certificate(): print(guest("cat /var/lib/incus/server.crt", timeout=30).strip())
 
 def remove():
@@ -116,6 +131,8 @@ a = sys.argv[1:]
 if a in ([], ["--check"]): build(bool(a))
 elif a == ["join"]: join()
 elif a == ["projects"]: projects()
+elif a == ["clean"]: clean()
+elif a == ["rights"]: rights()
 elif a == ["certificate"]: certificate()
 elif a == ["remove"]: remove()
 else: sys.exit(__doc__)
