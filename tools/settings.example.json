@@ -1,0 +1,17 @@
+{
+  "_about": "Copy to ~/.config/homelab/settings.json (mode 600) and fill in. Never commit your own copy. No secrets belong in here.",
+  "proxmox_ssh": "pve-1",
+  "gateway": "192.0.2.1",
+  "lan_ipv6_prefix": "2001:db8:1::/64",
+  "tailnet": "example.ts.net",
+  "lab": {
+    "name": "vm-lab-01", "vmid": 110, "node": "pve-1", "storage": "local-zfs", "template": 9000,
+    "cores": 4, "memory": 8192, "disk": 80, "pool": "lab", "images_gib": 50, "tag": "tag:lab"
+  },
+  "machines": {
+    "vm-workbox-01": {"lab_certificate": "PEM text of this machine's public certificate", "projects": ["demo"]}
+  },
+  "projects": {
+    "demo": {"lab": {"containers": 4, "cores": 2, "memory": 4096, "disk": 30}}
+  }
+}
