@@ -1,0 +1,6 @@
+#!/bin/bash
+# Herdr, except that `hc get` takes status and turn from the stand-in claude (real Claude Code reports these itself).
+real=/home/dev/.local/bin/herdr-core
+[ "$1" = get ] || exec "$real" "$@"
+s=$(cat /tmp/lead.state 2>/dev/null); case $s in ready) st=${LEAD_STATUS:-done} t=1;; busy) st=working t=2;; *) st=$s t=1;; esac
+"$real" "$@" | jq -c --arg s "$st" --argjson t "$t" '.status={state:$s}|.turn=$t'

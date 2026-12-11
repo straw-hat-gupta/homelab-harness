@@ -1,0 +1,63 @@
+#!/bin/bash
+# ops-approve: approve one ops-apply request on the ops VM, from the owner's Mac.
+# The approval travels Mac -> root SSH on the Proxmox node -> QEMU guest agent, and lands
+# as a root-owned file the VM's agents and opsbroker cannot create.
+#
+# usage: ops-approve <request-id>      (12 hex characters, printed by ops-apply)
+#        ops-approve --list            show requests waiting on the ops VM
+set -euo pipefail
+cfg() {  # one value from the owner's private settings; a second argument is used when it is not there
+  python3 -c 'import json,os,sys
+v=json.load(open(os.path.expanduser(os.environ.get("HOMELAB_SETTINGS","~/.config/homelab/settings.json"))))
+for k in sys.argv[1].split("."): v=v.get(k) if isinstance(v,dict) else None
+if v is None and len(sys.argv)<3: sys.exit("settings: %s is missing"%sys.argv[1])
+print(sys.argv[2] if v is None else v)' "$@"
+}
+VMID=${OPS_VMID:-$(cfg ops.vmid)}; PVE=$(cfg proxmox_ssh); OPS=$(cfg ops.name)
+[[ $VMID =~ ^[0-9]+$ && $PVE =~ ^[a-z][a-z0-9.-]*$ ]] || { echo "settings: bad ops.vmid or proxmox_ssh" >&2; exit 1; }
+# Find the node currently hosting the VM (it can migrate); OPS_NODE overrides.
+NODE=${OPS_NODE:-$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$PVE" \
+  "pvesh get /cluster/resources --type vm --output-format json" |
+  python3 -c 'import json,sys; v=int(sys.argv[1]); print(next(r["node"] for r in json.load(sys.stdin) if r.get("vmid")==v))' "$VMID")}
+[[ $NODE =~ ^[a-z][a-z0-9-]+$ ]] || { echo "could not find the node hosting VM $VMID" >&2; exit 1; }
+
+gexec() {  # run a bash snippet in the guest as root, print its stdout, fail on non-zero exit
+  ssh -o BatchMode=yes "$NODE" "qm guest exec $VMID --timeout 60 -- bash -c $(printf '%q' "$1")" |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); sys.stdout.write(d.get("out-data","")); sys.stderr.write(d.get("err-data","")); sys.exit(d.get("exitcode",1))'
+}
+
+if [[ ${1:-} == "--list" ]]; then
+  gexec 'cd /var/lib/opsbroker/pending 2>/dev/null || { echo none; exit 0; }; for f in *.json; do [ -e "$f" ] || { echo none; exit 0; }; python3 -c "import json,sys; r=json.load(open(sys.argv[1])); r[\"used\"] or print(\"\".join(c if c.isprintable() else \"?\" for c in \" \".join([r[\"id\"], r[\"action\"], *r[\"args\"], \"by\", r[\"requested_by\"]])))" "$f"; done'
+  exit 0
+fi
+
+ID=${1:-}
+[[ $ID =~ ^[0-9a-f]{12}$ ]] || { echo "usage: ops-approve <12-hex request id> | --list" >&2; exit 2; }
+
+REQ=$(gexec "cat /var/lib/opsbroker/pending/$ID.json") || { echo "no such request $ID" >&2; exit 1; }
+# The hash is computed here from what is shown below, not taken from the request; ops-apply runs only what matches it.
+# Text from the VM is printed without control characters, so it cannot change what the screen shows.
+SHOWN=$(python3 -c '
+import hashlib,json,re,sys,time
+r=json.loads(sys.stdin.read()); rid=sys.argv[1]
+def safe(t): return "".join(c if c.isprintable() else "?" for c in str(t))
+def stop(m): sys.exit("refusing: "+m)
+if r["id"]!=rid: stop("the request has another id")
+if r["used"]: stop("it was already used")
+if not r.get("will") or not isinstance(r["will"],list): stop("the request does not say what it will do")
+h=hashlib.sha256(json.dumps({"id":rid,"action":r["action"],"args":r["args"],"will":r["will"]},sort_keys=True).encode()).hexdigest()
+if h!=r["hash"]: stop("the request does not match its own hash")
+out=["  "+safe(x) for x in r["will"]]
+out+=["  command:   "+safe(" ".join([r["action"],*r["args"]])),
+      "  asked by:  %s at %s"%(safe(r["requested_by"]),time.strftime("%Y-%m-%d %H:%M",time.localtime(r["created"])))]
+print(h); print("\n".join(out))' "$ID" <<<"$REQ")
+HASH=${SHOWN%%$'\n'*}
+[[ $HASH =~ ^[0-9a-f]{64}$ ]] || { echo "request has no valid hash" >&2; exit 1; }
+
+echo "Request $ID on $OPS. If you approve, this happens:"
+echo "${SHOWN#*$'\n'}"
+read -r -p "Approve this exactly? Type yes: " ANSWER
+[[ $ANSWER == "yes" ]] || { echo "not approved"; exit 1; }
+
+gexec "install -d -o root -g opsbroker -m 0750 /var/lib/ops-approvals && umask 027 && printf '%s\n' $HASH > /var/lib/ops-approvals/$ID && chown root:opsbroker /var/lib/ops-approvals/$ID && logger -t ops-approve -p auth.notice \"approved request $ID from the Proxmox host\" && echo approved"
+echo "Valid for 1 hour. Tell the agent on $OPS to continue."

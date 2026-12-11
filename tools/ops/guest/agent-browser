@@ -1,0 +1,25 @@
+#!/bin/sh
+# agent-browser — a headless browser of its own for each agent.
+# Runs playwright-cli in a session of its own, named <space>-<terminal>, so independent
+# agents never steer the same browser. Evidence goes to ~/browser-runs/<session>/.
+# Usage: agent-browser <playwright-cli command> [args]   e.g. agent-browser open http://localhost:3000
+#        agent-browser whoami                             prints the session this agent would use
+die() { echo "agent-browser: $*" >&2; exit 127; }
+PATH="$HOME/.local/bin:$PATH"
+command -v node >/dev/null 2>&1 || die "Node.js is missing (expected ~/.local/bin/node). Run vm-home again."
+command -v playwright-cli >/dev/null 2>&1 || die "playwright-cli is missing. Install: npm install -g @playwright/cli@latest"
+ls -d "$HOME"/.cache/ms-playwright/chromium_headless_shell-* >/dev/null 2>&1 \
+  || die "headless Chromium is missing. Install: playwright-cli install-browser chromium --only-shell --with-deps"
+if [ -z "$PLAYWRIGHT_CLI_SESSION" ]; then
+  [ -n "$HC_TERMINAL_ID" ] || die "no session name. Run inside a Herdr terminal, or set PLAYWRIGHT_CLI_SESSION=<space>-<agent>."
+  space=$(hc get "$HC_TERMINAL_ID" --json 2>/dev/null | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("labels",{}).get("herdr.space",""))
+except Exception: print("")')
+  PLAYWRIGHT_CLI_SESSION="${space:-nospace}-${HC_TERMINAL_ID##*/}"
+fi
+session=$(printf %s "$PLAYWRIGHT_CLI_SESSION" | tr -c 'A-Za-z0-9_.-' '-')
+[ "$1" = whoami ] && { echo "$session"; exit 0; }
+out="$HOME/browser-runs/$session"; mkdir -p "$out"
+export PLAYWRIGHT_MCP_OUTPUT_DIR="$out"
+cd "$out" || die "cannot use $out"
+exec playwright-cli -s="$session" "$@"

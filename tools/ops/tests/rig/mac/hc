@@ -1,0 +1,2 @@
+#!/bin/sh
+f=$HOME/machines; case "$1 $2" in "machine ls") [ -f $f ] && echo '{"machines":[{"name":"vm-test-01"}]}' || echo '{"machines":[]}';; "machine add") touch $f;; esac

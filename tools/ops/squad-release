@@ -1,0 +1,63 @@
+#!/bin/bash
+# squad-release: sign and publish the squad version on `main`, with no questions. For the owner and agents on the Mac.
+# It releases only what the owner already merged to main, and only after the full test suite passed on exactly that commit.
+# The release key's passphrase comes from my login Keychain; it is never shown, and the key leaves the agent afterwards.
+#
+# usage: squad-release            release the newest commit of main
+#        squad-release --check    say what would happen; change nothing (does not run the tests)
+set -euo pipefail
+[[ $# == 0 || ( $# == 1 && $1 == --check ) ]] || { echo "usage: squad-release [--check]" >&2; exit 2; }
+[[ -z ${SQUAD_ROLE:-} ]] || { echo "squad-release: not from inside a squad" >&2; exit 1; }
+SRC=${SQUAD_RELEASE_SRC:-$HOME/.local/share/squad-config}; KEY=$HOME/.ssh/squad_release
+cfg() {  # one value from the owner's private settings; a second argument is used when it is not there
+  python3 -c 'import json,os,sys
+v=json.load(open(os.path.expanduser(os.environ.get("HOMELAB_SETTINGS","~/.config/homelab/settings.json"))))
+for k in sys.argv[1].split("."): v=v.get(k) if isinstance(v,dict) else None
+if v is None and len(sys.argv)<3: sys.exit("settings: %s is missing"%sys.argv[1])
+print(sys.argv[2] if v is None else v)' "$@"
+}
+TEST=$(cfg ops.squad_host); VM=$(cfg ops.user)@$TEST.$(cfg tailnet)
+[[ $VM =~ ^[a-z][a-z0-9_-]*@[a-z0-9.-]+$ ]] || { echo "settings: bad ops.user, ops.squad_host or tailnet" >&2; exit 1; }
+G=(git -C "$SRC"); export GIT_TERMINAL_PROMPT=0
+die() { echo "squad-release: $*" >&2; exit 1; }
+[[ -f $KEY && -f $KEY.pub ]] || die "no release key; run owner-setup first"
+[[ -s $HOME/.config/squad/allowed_signers ]] || die "no allowed_signers on this Mac; run owner-setup release first"
+
+# 1. Exactly main, as merged on the test machine. GitHub may be behind it but never different.
+"${G[@]}" fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main || die "cannot reach $TEST"
+"${G[@]}" fetch -q --no-tags github +refs/heads/main:refs/remotes/github/main 'refs/tags/rel/*:refs/tags/rel/*' || die "cannot reach GitHub, or a published release tag was changed"
+REV=$("${G[@]}" rev-parse refs/remotes/origin/main)
+"${G[@]}" merge-base --is-ancestor refs/remotes/github/main "$REV" || die "main on GitHub has commits that main on $TEST does not; sort that out first"
+PUBLISHED=$("${G[@]}" ls-remote github 'refs/tags/rel/*')
+TAG=$("${G[@]}" tag -l 'rel/*' --points-at "$REV" | sort -V | tail -1)
+if [[ -n $TAG ]] && grep -q "refs/tags/$TAG\$" <<<"$PUBLISHED"; then echo "main ($("${G[@]}" rev-parse --short "$REV")) is already released as $TAG"; exit 0; fi
+echo "version: $("${G[@]}" log -1 --format='%h %s' "$REV")"
+[[ ${1:-} != --check ]] || { echo "check only: would test it on $TEST, then sign and publish it"; exit 0; }
+
+# 2. The full suite on that commit, in a separate copy on the test machine.
+echo "testing on $TEST (about six minutes)"
+OUT=$(ssh -o BatchMode=yes -o ServerAliveInterval=30 "$VM" bash -s "$REV" <<'VMEOF'
+export PATH=$HOME/.local/bin:$PATH; d=$HOME/.cache/squad-release-test
+exec 9>$HOME/.cache/squad-release.lock; flock -n 9 || { echo "another release test is running"; exit 1; }
+cd ~/squad-config || exit 1; git worktree remove --force "$d" 2>/dev/null; git worktree add -q --detach "$d" "$1" || exit 1
+"$d/tests/ci.sh" "$d" --allow-golden-diff </dev/null >"$d.log" 2>&1; grep '^FAIL' "$d.log" | head -5; tail -1 "$d.log"
+git worktree remove --force "$d"
+VMEOF
+) || die "the test run on $TEST stopped: $(tail -1 <<<"${OUT:-no answer}")"
+LAST=$(tail -1 <<<"$OUT")
+[[ $LAST == "ci: PASS commit=$REV dirty=no "* && $LAST == *" failed=0 "* ]] || { echo "$OUT" >&2; die "tests did not pass; nothing was signed"; }
+echo "tests: $(grep -oE 'passed=[0-9]+' <<<"$LAST" | cut -d= -f2) passed"
+
+# 3. Sign with the key from an agent of its own, so no other program on this Mac gets it.
+if [[ -z $TAG ]]; then
+  eval "$(/usr/bin/ssh-agent -s)" >/dev/null; trap 'kill "$SSH_AGENT_PID" 2>/dev/null' EXIT
+  SSH_ASKPASS=/usr/bin/false SSH_ASKPASS_REQUIRE=force /usr/bin/ssh-add -q --apple-use-keychain "$KEY" </dev/null 2>/dev/null ||
+    die "the Keychain does not have the passphrase; run owner-setup release"
+  SQUAD_SOURCE=$SRC "$HOME/.local/bin/squad" release create "$REV" --key "$KEY.pub" >/dev/null || die "signing failed"
+  TAG=$("${G[@]}" tag -l 'rel/*' --points-at "$REV" | sort -V | tail -1)
+fi
+"${G[@]}" -c gpg.ssh.allowedSignersFile="$HOME/.config/squad/allowed_signers" verify-tag "$TAG" 2>/dev/null || die "$TAG does not verify; not publishing it"
+
+# 4. Publish: that tag, and main up to the same commit.
+"${G[@]}" push -q github "$REV:refs/heads/main" "refs/tags/$TAG" || die "$TAG is signed but not published; run squad-release again"
+echo "released: $TAG"

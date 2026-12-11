@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stand-in for tailscale in the test VM: joins when it gets the fake key.
+s=/var/lib/fake-ts
+case $1 in
+  status) [ -f $s ] && echo "{\"BackendState\":\"Running\",\"Self\":{\"DNSName\":\"$(cat $s).example.ts.net.\",\"Tags\":[\"tag:workbox\"]}}" || echo '{"BackendState":"NeedsLogin"}';;
+  up) for a; do case $a in --auth-key=file:*) k=$(cat "${a#--auth-key=file:}");; --hostname=*) n=${a#*=};; esac; done
+      [ "$k" = tskey-auth-FAKE ] || exit 1; echo "${FAKE_TS_NAME:-$n}" >$s;;
+esac

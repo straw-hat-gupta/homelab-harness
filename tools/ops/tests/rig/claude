@@ -1,0 +1,4 @@
+#!/bin/bash
+# Stand-in for Claude Code in the test VM: prints what it was given, then each line typed to it.
+echo "FAKE CLAUDE token=${CLAUDE_CODE_OAUTH_TOKEN:+set}"; echo ready >/tmp/lead.state
+while IFS= read -r l; do echo "GOT: $l"; printf '%s\n' "$l" >>/tmp/lead.got; echo busy >/tmp/lead.state; done
