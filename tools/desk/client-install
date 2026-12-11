@@ -1,0 +1,38 @@
+#!/bin/bash
+# Give a workbox the `homelab` command. Runs on the owner's Mac, after tools/desk/install; signs in to the workbox as its normal user.
+# usage: client-install MACHINE            install or update; prints the machine's public key for the settings file
+#        client-install MACHINE --check    compare, and try the desk
+#        client-install MACHINE --undo     remove it and its key; the list of sent requests stays
+# The desk's host key is read through Proxmox, so the first connection does not have to trust the network.
+set -euo pipefail
+cd "$(dirname "$0")"; . ../ops/installer.sh
+M=${1:-} DO=${2:-install}; DO=${DO#--}
+[[ $M =~ ^[a-z][a-z0-9-]+$ && $DO =~ ^(install|check|undo)$ && $# -le 2 ]] || die "usage: client-install MACHINE [--check|--undo]"
+python3 "$CFG" get "machines.$M" >/dev/null || die "$M is not in the settings"
+PORT=$(cfg ops.desk_port); NET=$(cfg tailnet); U=$(cfg ops.user)
+[[ $PORT =~ ^[0-9]{4,5}$ && $NET =~ ^[a-z0-9.-]+$ && $U =~ ^[a-z][a-z0-9_-]*$ ]] || die "bad ops.desk_port, tailnet or ops.user in the settings"
+KEY=$(./install --host-key | sed -n 's/^host-key //p'); [[ $KEY =~ ^ssh-ed25519\ [A-Za-z0-9+/]{68}$ ]] || die "could not read the desk's host key"
+cp homelab on-workbox.sh "$T/"
+cat >"$T/ssh_config" <<EOF
+Host desk
+  HostName $OPS.$NET
+  Port $PORT
+  User desk
+  HostKeyAlias homelab-desk
+  HostKeyAlgorithms ssh-ed25519
+  UserKnownHostsFile ~/.config/homelab/known_hosts
+  GlobalKnownHostsFile /dev/null
+  StrictHostKeyChecking yes
+  IdentityFile ~/.config/homelab/desk_key
+  IdentitiesOnly yes
+  IdentityAgent none
+  BatchMode yes
+  RequestTTY no
+  ClearAllForwardings yes
+  ConnectTimeout 10
+  ServerAliveInterval 15
+  ServerAliveCountMax 4
+EOF
+echo "homelab-desk $KEY" >"$T/known_hosts"
+COPYFILE_DISABLE=1 tar --no-xattrs -czf - -C "$T" . | ssh -o BatchMode=yes -o ConnectTimeout=10 "$U@$M.$NET" \
+  "set -e; d=\$(mktemp -d); trap 'rm -rf \"\$d\"' EXIT; tar -xzf - -C \"\$d\"; cd \"\$d\"; bash ./on-workbox.sh $DO $M </dev/null"

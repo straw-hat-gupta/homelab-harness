@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""desk-notify: tells the homelab squad's Lead once about each new request. Runs all the time as a user service.
+
+The note has a fixed form and holds only the number, the project and the action; the request's own text is never in it.
+While the Lead is not there, or is stopped at a question, it tries again every 30 seconds.
+"""
+import json, os, pathlib, re, subprocess, sys, time
+BELL = pathlib.Path(os.environ.get("DESK_BELL", "/var/lib/desk/bell/new"))   # the desk touches this file for each new request
+TOLD = pathlib.Path(os.environ.get("DESK_TOLD", "~/.local/state/desk-notify/told.json")).expanduser()
+SPACE = "homelab"
+SHAPE = {"id": r"[0-9]{8}-[0-9a-f]{12}", "project": r"[a-z][a-z0-9-]{1,40}", "action": r"ask|deploy|test-on-homelab"}
+
+def run(*a): return json.loads(subprocess.run(a, capture_output=True, text=True, timeout=30, check=True).stdout)
+def lead():
+    for t in run("hc", "ls", "--json")["terminals"]:
+        l = run("hc", "get", t["address"], "--json").get("labels") or {}   # `ls` has no labels
+        if l.get("herdr.space") == SPACE and l.get("herdr.tab") == "lead": return t["address"]
+    raise LookupError("the Lead is not there")
+
+def once():
+    """True when nobody is left to be told about."""
+    rows = run("desk", "list", "--json")
+    try: told = json.loads(TOLD.read_text())
+    except (OSError, ValueError): told = []
+    told = [i for i in told if any(r["id"] == i for r in rows)]   # closed requests are forgotten
+    new = [r for r in rows if r["state"] == "queued" and r["id"] not in told and all(re.fullmatch(x, r[k]) for k, x in SHAPE.items())]
+    if not new: return True
+    to = lead()
+    for r in new:
+        subprocess.run(["hc", "send", to, f"New homelab request {r['id']}: project {r['project']}, action {r['action']}. Read it with: desk show {r['id']}"],
+                       capture_output=True, timeout=60, check=True)
+        told.append(r["id"]); TOLD.parent.mkdir(parents=True, exist_ok=True)
+        t = TOLD.with_suffix(".new"); t.write_text(json.dumps(told)); os.replace(t, TOLD)
+        print(f"told the Lead about {r['id']}", flush=True)
+    return True
+
+def main():
+    seen, why = None, ""
+    while True:
+        try: bell = BELL.stat().st_mtime_ns
+        except OSError: bell = 0
+        if bell != seen:
+            try: once(); seen, why = bell, ""
+            except (subprocess.SubprocessError, OSError, ValueError, KeyError, LookupError) as e:
+                if str(e) != why: why = str(e); print(f"waiting: {type(e).__name__}", flush=True)   # once, not every 30 seconds
+                time.sleep(25)
+        time.sleep(5)
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--once"]: sys.exit(not once())
+    main()
