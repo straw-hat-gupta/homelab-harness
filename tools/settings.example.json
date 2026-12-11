@@ -5,13 +5,51 @@
   "lan_ipv6_prefix": "2001:db8:1::/64",
   "tailnet": "example.ts.net",
   "lab": {
-    "name": "vm-lab-01", "vmid": 110, "node": "pve-1", "storage": "local-zfs", "template": 9000,
-    "cores": 4, "memory": 8192, "disk": 80, "pool": "lab", "images_gib": 50, "tag": "tag:lab"
+    "name": "vm-lab-01",
+    "vmid": 110,
+    "node": "pve-1",
+    "storage": "local-zfs",
+    "template": 9000,
+    "cores": 4,
+    "memory": 8192,
+    "disk": 80,
+    "pool": "lab",
+    "images_gib": 50,
+    "tag": "tag:lab"
   },
   "machines": {
-    "vm-workbox-01": {"lab_certificate": "PEM text of this machine's public certificate", "projects": ["demo"]}
+    "vm-workbox-01": {
+      "lab_certificate": "PEM text of this machine's public certificate",
+      "projects": [
+        "demo"
+      ],
+      "vmid": 103,
+      "desk_key": "ssh-ed25519 AAAA... (public key of this machine)"
+    }
   },
   "projects": {
-    "demo": {"lab": {"containers": 4, "cores": 2, "memory": 4096, "disk": 30}}
+    "demo": {
+      "lab": {
+        "containers": 4,
+        "cores": 2,
+        "memory": 4096,
+        "disk": 30
+      },
+      "may": [
+        "ask"
+      ]
+    }
+  },
+  "ops": {
+    "name": "vm-ops-01",
+    "vmid": 105,
+    "user": "admin",
+    "desk_port": 2222,
+    "api_hosts": [
+      "192.0.2.11"
+    ],
+    "protected": [
+      401
+    ]
   }
 }
