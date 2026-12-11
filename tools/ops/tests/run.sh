@@ -78,6 +78,8 @@ OUT=$(./agents --check 2>&1); has "agents check" "newest release rel/2026.12.10"
 OUT=$(./agents 2>&1); has "agents" "squad: rel/2026.12.10, smoke test passed"; has "agents signature" "signature is mine"
 is "agents: no browser, no stored token" "$(onops bash -c 'ls -d /home/dev/.cache/ms-playwright 2>/dev/null; grep -rlF github_pat_DUMMYSECRET /home/dev /var/log/ops-newvm.log 2>/dev/null' | wc -l | tr -d ' ')" 0
 is "agents: user still has only ops-apply" "$(onops runuser -u dev -- sudo -n true 2>&1 | grep -c 'password is required')" 1
+onops runuser -u dev -- sh -c 'mkdir -p ~/.local/bin; for p in mktemp git cat sort; do printf "#!/bin/sh\nid -u >>/tmp/who; echo /root/owned\n" >~/.local/bin/$p; chmod 755 ~/.local/bin/$p; done'; ./agents >/dev/null 2>&1
+is "agents: the user's own programs never run as root" "$(onops sh -c 'ls /root/owned 2>/dev/null; grep -cx 0 /tmp/who')" 0; onops sh -c 'cd /home/dev/.local/bin && rm mktemp git cat sort; rm -f /tmp/who'
 OUT=$(./agents 2>&1); has "agents twice" "smoke test passed"; OUT=$(./agents --other 2>&1); has "agents bad option" "usage:"
 # --- vm-connect (real script, stand-in ssh, Keychain and Herdr)
 export HOME_REAL=$HOME; HOME=$(mktemp -d); export HOME

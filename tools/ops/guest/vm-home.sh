@@ -6,22 +6,26 @@ NODE_SHA_x64=9d71dc178e15eb59247e7acfc863b1ad501d0c8feffbec81ff775d43cfb0e8f1
 NODE_SHA_arm64=99064162db575e6a4cf77a6c34ea278b41d535808078766ec6ebd833915e872b
 PLAYWRIGHT=0.1.25  # the pin in config/tool-recipes.json
 
-git_release() {  # git with the read-only token, through a private file that is deleted when this script ends
+# Root downloads and checks; the agents' user gets only the checked result, as a file it cannot change. That user never sees the token,
+# and root never uses a name, a file or a program that the user chose: on the ops VM it has no other way to root.
+REL=/var/lib/ops-release
+rgit() { env -i HOME=/nonexistent PATH=/usr/bin:/bin LANG=C.UTF-8 GIT_TERMINAL_PROMPT=0 /usr/bin/git "$@"; }
+with_token() {  # Git with the read-only token, through a file of root's that is deleted when this script ends
   if [ -z "${TOKF:-}" ]; then
-    TOKF=$(as_sam mktemp "/run/user/$(id -u "$U")/ops.XXXXXX"); trap 'rm -f "$TOKF"' EXIT
+    TOKF=$(mktemp -p /run ops-release.XXXXXX); trap 'rm -f "$TOKF"' EXIT
     printf 'username=x-access-token\npassword=%s\n' "$RELEASE_TOKEN" >"$TOKF"
   fi
-  as_sam env GIT_TERMINAL_PROMPT=0 git -C "$SRC" -c credential.helper= -c credential.helper="!cat $TOKF; :" "$@"
+  rgit -c credential.helper= -c credential.helper="!cat $TOKF; :" "$@"
 }
 
 newest_signed() {  # prints the tag; refuses anything not signed by my key, before any of its code runs
   local tag obj
-  tag=$(as_sam git -C "$SRC" tag -l 'rel/[0-9]*' | grep -E '^rel/[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$' | sort -V | tail -1)
+  tag=$(rgit -C "$REL/git" tag -l 'rel/[0-9]*' | grep -E '^rel/[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$' | sort -V | tail -1)
   [ -n "$tag" ] || die "no squad release exists yet (no rel/* tag on GitHub)"
-  obj=$(as_sam git -C "$SRC" rev-parse "refs/tags/$tag")
-  [ "$(as_sam git -C "$SRC" cat-file -t "$obj")" = tag ] || die "$tag is not signed; refusing it"
-  [ "$(as_sam git -C "$SRC" cat-file tag "$obj" | sed -n '/^$/q; s/^tag //p')" = "$tag" ] || die "$tag is a renamed tag; refusing it"
-  as_sam git -c gpg.ssh.allowedSignersFile="$1" -c gpg.ssh.program=ssh-keygen -C "$SRC" verify-tag "$obj" 2>&1 \
+  obj=$(rgit -C "$REL/git" rev-parse "refs/tags/$tag")
+  [ "$(rgit -C "$REL/git" cat-file -t "$obj")" = tag ] || die "$tag is not signed; refusing it"
+  [ "$(rgit -C "$REL/git" cat-file tag "$obj" | sed -n '/^$/q; s/^tag //p')" = "$tag" ] || die "$tag is a renamed tag; refusing it"
+  rgit -c gpg.ssh.allowedSignersFile="$REL/allowed_signers" -c gpg.ssh.program=/usr/bin/ssh-keygen -C "$REL/git" verify-tag "$obj" 2>&1 \
     | grep -q '^Good "git" signature for ' || die "$tag is not signed by my release key; refusing it"
   echo "$tag"
 }
@@ -73,9 +77,8 @@ main() {
   only_one
   local tag
   if [ "$CHECK" = 1 ]; then
-    SRC=/
-    git_release --version >/dev/null  # makes the token file here, not in the subshell below
-    tag=$(git_release ls-remote --tags --refs "$REPO" 'refs/tags/rel/*' 2>>"$LOG" | sed 's|.*refs/tags/||' | sort -V | tail -1) || die "cannot read the squad repository with the read-only token"
+    with_token --version >/dev/null  # makes the token file here, not in the subshell below
+    tag=$(with_token ls-remote --tags --refs "$REPO" 'refs/tags/rel/*' 2>>"$LOG" | sed 's|.*refs/tags/||' | sort -V | tail -1) || die "cannot read the squad repository with the read-only token"
     [ -n "$tag" ] || die "no squad release exists yet (no rel/* tag on GitHub)"
     ok "check only: newest release $tag (signature is checked at install); installed: $(x=$(now_on); echo "${x:-none}")"
     return
@@ -83,9 +86,13 @@ main() {
   as_sam mkdir -p "$SRC" "$CFG"
   printf '%s\n' "$SIGNERS" | as_sam sh -c "cat >$CFG/allowed_signers.new && mv $CFG/allowed_signers.new $CFG/allowed_signers"
   [ -d "$SRC/.git" ] || { quiet as_sam git init -q -b main "$SRC"; quiet as_sam git -C "$SRC" remote add origin "$REPO"; }
-  git_release fetch --quiet --no-tags origin 'refs/tags/rel/*:refs/tags/rel/*' >>"$LOG" 2>&1 \
+  install -d -o root -g "$U" -m 750 "$REL"; printf '%s\n' "$SIGNERS" >"$REL/allowed_signers"
+  [ -d "$REL/git" ] || quiet rgit init -q --bare --template= "$REL/git"
+  with_token -C "$REL/git" fetch --quiet --no-tags "$REPO" 'refs/tags/rel/*:refs/tags/rel/*' >>"$LOG" 2>&1 \
     || die "cannot fetch the squad releases: token expired, or a published tag was changed (details in the VM: $LOG)"
-  tag=$(newest_signed "$CFG/allowed_signers")
+  tag=$(newest_signed)
+  quiet rgit -C "$REL/git" bundle create -q "$REL/release.bundle" $(rgit -C "$REL/git" for-each-ref --format='%(refname)' 'refs/tags/rel/')
+  quiet as_sam git -C "$SRC" fetch --quiet --no-tags "$REL/release.bundle" 'refs/tags/rel/*:refs/tags/rel/*'
   ok "release $tag: signature is mine"
   quiet as_sam git -C "$SRC" checkout -q --detach "refs/tags/$tag"
   home_folder "$SRC/templates/agent-home"

@@ -7,7 +7,7 @@
       --commit REV    copy this branch, tag or commit (default HEAD); --no-code copies nothing
       --setup CMD     run first, as root (for example: apt-get install -y python3-venv)
       --docker        install Docker first
-      --get PATH      afterwards copy PATH out of the container into ./lab-out/ (files and folders, no links, at most 1 GB)
+      --get PATH      afterwards copy PATH out of the container into ./lab-out/ (only in a project folder; no links, at most 1 GB)
       --cores N --memory GiB --disk GiB     default 1, 1, 7; the project has its own total limits
       --timeout MIN   default 30, at most 60
       --keep          leave the container running (it is removed after 24 hours)
@@ -37,6 +37,10 @@ def project(given):
     if not re.fullmatch(r"[a-z][a-z0-9-]{1,40}", given): sys.exit("lab: which project? use --project NAME")
     return given
 
+def own_folder():
+    """A temporary folder where an agent's sandbox may not write: not /tmp, and not the place TMPDIR names."""
+    d = pathlib.Path("~/.local/state/homelab-tools").expanduser(); d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return tempfile.TemporaryDirectory(dir=d)
 def clean_copy(rev, folder):
     """(commit, environment) for Git commands in `folder`, an empty repository that borrows this one's objects. Git runs programs that a
     repository's own settings name (hooks, filters); an agent can write those settings, and this tool runs outside the agent's sandbox."""
@@ -91,9 +95,12 @@ def fetch(p, name, path):
 def run(a):
     if not a.command: sys.exit("lab: nothing to run; put the command after --")
     p, name = project(a.project), f"t-{secrets.token_hex(4)}"
+    if a.get:   # an agent reads some folders as its own settings or skills; nothing from a container may land there
+        tree = sh("git", "rev-parse", "--is-inside-work-tree", capture_output=True, text=True).stdout.strip() == "true"
+        if not tree or {".agents", ".claude", ".codex", ".config", ".git", ".squad", ".ssh"} & set(pathlib.Path(os.getcwd()).parts): sys.exit("lab: --get works only in a project folder")
     rev = None
     if not a.no_code:
-        bare = tempfile.TemporaryDirectory(prefix="lab-"); rev, env_git = clean_copy(a.commit, bare.name)
+        bare = own_folder(); rev, env_git = clean_copy(a.commit, bare.name)
         if not rev: sys.exit("lab: no such commit here; --commit takes a branch, a tag or a commit")
     for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, lambda *_: sys.exit(143))
     code, made = 1, False

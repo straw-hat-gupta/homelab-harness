@@ -33,6 +33,10 @@ def safe(x):
 def git(*a):
     p = subprocess.run(["git", *a], capture_output=True, text=True)
     return p.stdout.strip() if p.returncode == 0 else ""
+def own_folder():
+    """A temporary folder where an agent's sandbox may not write: not /tmp, and not the place TMPDIR names."""
+    d = pathlib.Path("~/.local/state/homelab-tools").expanduser(); d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return tempfile.TemporaryDirectory(dir=d)
 def clean_copy(rev, folder):
     """(commit, environment) for Git commands in `folder`, an empty repository that borrows this one's objects. Git runs programs that a
     repository's own settings name (hooks, filters); an agent can write those settings, and this tool runs outside the agent's sandbox."""
@@ -105,7 +109,7 @@ def ask(do, a):
     if not r["project"]: sys.exit("homelab: which project? use --project NAME")
     BOX.mkdir(parents=True, exist_ok=True, mode=0o700)
     if do != "ask" or "commit" in o:
-        with tempfile.TemporaryDirectory(prefix="homelab-") as t:
+        with own_folder() as t:
             commit, env = clean_copy(o.get("commit") or "HEAD", t)
             r["commit"] = commit or sys.exit("homelab: no such commit here; --commit takes a branch, a tag or a commit")
             ref = f"refs/homelab/{r['id']}"; subprocess.run(["git", "update-ref", ref, commit], cwd=t, env=env, capture_output=True)

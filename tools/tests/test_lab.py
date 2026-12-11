@@ -13,8 +13,8 @@ if c[0] == "timeout": sys.exit(subprocess.run(["bash", "-c", c[-1]], cwd=root + 
 '''
 class Lab(unittest.TestCase):
     def setUp(self):
-        self.d = d = pathlib.Path(tempfile.mkdtemp()).resolve(); self.addCleanup(shutil.rmtree, d); (d / "bin").mkdir(); (d / "bin/incus").write_text(INCUS); (d / "bin/incus").chmod(0o755)
-        self.r = d / "repo"; self.r.mkdir(); self.env = {**os.environ, "COPYFILE_DISABLE": "1", "PATH": f"{d}/bin:{os.environ['PATH']}", "BOX_ROOT": str(d / "box"), "HOMELAB_BOX": str(d / "out"), "HOMELAB_SSH": json.dumps(["false"])}
+        self.d = d = pathlib.Path(tempfile.mkdtemp()).resolve(); self.addCleanup(shutil.rmtree, d); (d / "bin").mkdir(); (d / "home").mkdir(); (d / "tmp").mkdir(); (d / "bin/incus").write_text(INCUS); (d / "bin/incus").chmod(0o755)
+        self.r = d / "repo"; self.r.mkdir(); self.env = {**os.environ, "HOME": str(d / "home"), "TMPDIR": str(d / "tmp"), "COPYFILE_DISABLE": "1", "PATH": f"{d}/bin:{os.environ['PATH']}", "BOX_ROOT": str(d / "box"), "HOMELAB_BOX": str(d / "out"), "HOMELAB_SSH": json.dumps(["false"])}
         (self.r / "f").write_text("hello\n"); (self.r / ".gitattributes").write_text("f filter=evil\n")
         self.git("init", "-q", "-b", "main"); self.git("add", "."); self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x")
         self.head = self.git("rev-parse", "HEAD")
@@ -48,6 +48,14 @@ class Lab(unittest.TestCase):
         self.assertEqual((safe / "runtime.json").read_text(), "mine"); self.assertEqual([x.name for x in (self.r / "lab-out/rep").iterdir()], ["runtime.json"])
         self.lab("--get", "p", "--", "true"); self.assertFalse((self.r / "lab-out/p").exists())
         for x in ("/", "..", "."): self.assertIn("could not", self.lab("--get", x, "--", "true").stderr) if x != "." else None
+    def test_git_work_is_out_of_an_agents_reach(self):
+        self.lab("--", f"ls {self.d}/home/.local/state/homelab-tools {self.d}/tmp | tee {self.d}/seen"); self.assertIn("tmp", (self.d / "seen").read_text())
+        seen = (self.d / "seen").read_text().split(f"{self.d}/tmp:")[1].split(f"{self.d}")[0]; self.assertEqual(seen.strip(), "")
+        self.assertEqual(list((self.d / "home/.local/state/homelab-tools").iterdir()), [])
+    def test_results_only_in_a_project(self):
+        (self.d / "plain").mkdir(); (self.r / ".claude/skills").mkdir(parents=True)
+        for c in (self.d / "plain", self.r / ".claude/skills"):
+            p = self.lab("--no-code", "--get", "SKILL.md", "--", "echo x >SKILL.md", cwd=c); self.assertIn("only in a project folder", p.stderr); self.assertEqual(list(c.iterdir()), [])
     def test_no_network_no_lab(self):
         self.assertIn("sensitive", self.lab("--", "true", SQUAD_NO_NETWORK="1").stderr); self.assertIn("sensitive", self.tool("desk/homelab", "ask", "x", SQUAD_NO_NETWORK="1").stderr)
 if __name__ == "__main__": unittest.main()
