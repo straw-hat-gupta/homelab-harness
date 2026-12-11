@@ -45,10 +45,10 @@ def run(a):
         rev = must(sh("git", "rev-parse", "--verify", f"{a.commit}^{{commit}}", capture_output=True), "reading the commit").stdout.decode().strip()
         if a.commit == "HEAD" and sh("git", "status", "--porcelain", capture_output=True).stdout: print("lab: uncommitted changes are not included", file=sys.stderr)
     for s in (signal.SIGTERM, signal.SIGHUP): signal.signal(s, lambda *_: sys.exit(143))
-    code = 1
+    code, made = 1, False
     try:
         must(incus(p, "launch", a.image, R + name, "-q", "-c", f"limits.cpu={a.cores}", "-c", f"limits.memory={a.memory}GiB",
-                   "-d", f"root,size={a.disk}GiB", capture_output=True), "creating the container")
+                   "-d", f"root,size={a.disk}GiB", capture_output=True), "creating the container"); made = True
         print(f"lab: container {name} in project {p}" + (f", commit {rev[:12]}" if rev else ""), file=sys.stderr)
         must(incus(p, "exec", R + name, "--", "sh", "-c", "for i in $(seq 60); do getent hosts archive.ubuntu.com >/dev/null && exit 0; sleep 1; done; exit 1",
                    capture_output=True), "waiting for the network")
@@ -73,7 +73,7 @@ def run(a):
         if a.keep: print(f"lab: kept {name}; remove it with: lab rm {name} --project {p}", file=sys.stderr)
         else:
             gone = incus(p, "delete", "--force", R + name, capture_output=True)
-            print(f"lab: exit {code}; container removed" if not gone.returncode else f"lab: could not remove {name}; the lab removes it after 24 hours", file=sys.stderr)
+            if made or not gone.returncode: print(f"lab: exit {code}; container removed" if not gone.returncode else f"lab: could not remove {name}; the lab removes it after 24 hours", file=sys.stderr)
 
 def main():
     ap = argparse.ArgumentParser(prog="lab", usage=__doc__, add_help=False); sub = ap.add_subparsers(dest="do")

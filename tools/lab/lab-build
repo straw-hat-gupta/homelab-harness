@@ -5,6 +5,7 @@
   lab-build            create the VM if it is missing, write its firewall, install Incus and Tailscale
   lab-build projects   make the lab's projects, limits and machine keys match the settings
   lab-build join       print the link that adds it to the tailnet (the owner approves it in a browser)
+  lab-build certificate   print the lab's public certificate, for lab-connect
   lab-build remove     stop and delete the VM and its pool (asks for the VM name)
 
 It touches only the VM number in the settings, and only if that VM carries this tool's marker.
@@ -94,12 +95,16 @@ if [ "$(st .BackendState)" != Running ]; then
   systemctl is-active -q lab-join || systemd-run -q --unit=lab-join tailscale up --reset --hostname={L['name']} --advertise-tags={L['tag']} --ssh=false --accept-routes=false --accept-dns=false
   for i in $(seq 30); do u=$(st .AuthURL); [ -n "$u" ] && [ "$u" != null ] && break; sleep 1; done
   if [ -n "$u" ] && [ "$u" != null ]; then echo "open $u"; else journalctl -u lab-join -n 3 -o cat; fi
-else echo "joined as $(st .Self.DNSName) $(st '.Self.Tags|join(",")')"; fi
+else
+  incus config set core.https_address :8443   # reachable over the tailnet only: the VM's firewall and the lab's own rules block the rest
+  echo "joined as $(st .Self.DNSName) $(st '.Self.Tags|join(",")')"; fi
 """, timeout=60).strip())
 
 def projects():
     if not mine(): sys.exit("run lab-build first")
     print(guest((HERE / "guest/projects.sh").read_text(), timeout=120, PROJECTS=json.dumps(S["projects"]), MACHINES=json.dumps(S["machines"])).strip())
+
+def certificate(): print(guest("cat /var/lib/incus/server.crt", timeout=30).strip())
 
 def remove():
     if not mine(): sys.exit("there is no such VM")
@@ -111,5 +116,6 @@ a = sys.argv[1:]
 if a in ([], ["--check"]): build(bool(a))
 elif a == ["join"]: join()
 elif a == ["projects"]: projects()
+elif a == ["certificate"]: certificate()
 elif a == ["remove"]: remove()
 else: sys.exit(__doc__)
