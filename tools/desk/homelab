@@ -11,18 +11,25 @@ The request is kept here until the homelab squad's machine has it, so it may be 
 Your Lead gets a short note when the answer is ready. Changes to real machines need the owner's approval; that can take a while.
 Never put passwords, tokens or keys in a request.
 """
-import datetime as dt, json, os, pathlib, re, secrets, subprocess, sys
+import datetime as dt, fcntl, json, os, pathlib, re, secrets, subprocess, sys
 BOX = pathlib.Path(os.environ.get("HOMELAB_BOX", "~/.local/state/homelab")).expanduser()
 CONF = pathlib.Path(os.environ.get("HOMELAB_CONF", "~/.config/homelab")).expanduser()
 DONE = ("done", "failed", "refused", "cancelled", "not accepted")
+STATES = DONE + ("queued", "taken", "needs-approval")
 
 def call(head, data=b""):
     """One exchange with the desk. None = it cannot be reached now."""
     cmd = json.loads(os.environ["HOMELAB_SSH"]) if "HOMELAB_SSH" in os.environ else ["ssh", "-F", str(CONF / "ssh_config"), "desk"]
     try: p = subprocess.run(cmd, input=json.dumps(head).encode() + b"\n" + data, capture_output=True, timeout=240)
     except (subprocess.TimeoutExpired, OSError): return None
-    try: return json.loads(p.stdout)
+    try: a = json.loads(p.stdout)
     except ValueError: return None
+    return safe(a) if isinstance(a, dict) and "ok" in a and not a.get("retry") else None
+def safe(x):
+    """The other side's text without control characters, and only states we know."""
+    if isinstance(x, dict): return {k: safe(v) for k, v in x.items() if k != "state" or v in STATES}
+    if isinstance(x, list): return [safe(v) for v in x]
+    return "".join(c for c in x if c in "\n\t" or c.isprintable()) if isinstance(x, str) else x
 def git(*a):
     p = subprocess.run(["git", *a], capture_output=True, text=True)
     return p.stdout.strip() if p.returncode == 0 else ""
@@ -39,29 +46,34 @@ def send(r):
     b = BOX / f"{r['request']['id']}.bundle"; data = b.read_bytes() if b.exists() else b""
     a = call({"do": "submit", "request": r["request"], "bundle": len(data)}, data)
     if a is None: return False
-    if a["ok"]: r["state"] = a["state"]
-    else: r["state"], r["why"] = "not accepted", a["why"]
+    if a["ok"]: r["state"] = a.get("state", "queued")
+    else: r["state"], r["why"] = "not accepted", a.get("why", "no reason given")
     b.unlink(missing_ok=True); write(r); return True
 
 def note(r):
     """A short fixed-form note to the Lead that asked. Text from the other side is never put in it."""
     i, space = r["request"]["id"], r["request"]["space"]
     try:
-        ls = json.loads(subprocess.run(["hc", "ls", "--json"], capture_output=True, text=True, timeout=20).stdout)
-        t = next(t for t in ls["terminals"] if t.get("labels", {}).get("herdr.space") == space and t["labels"].get("herdr.tab") == "lead")
-        ok = subprocess.run(["hc", "send", t.get("address") or t["id"], f"homelab request {i} is now: {r['state']}. Read it with: homelab result {i}"], capture_output=True, timeout=30).returncode == 0
+        hc = lambda *a: json.loads(subprocess.run(["hc", *a, "--json"], capture_output=True, text=True, timeout=20).stdout)
+        tabs = {t["address"]: hc("get", t["address"]).get("labels") or {} for t in hc("ls")["terminals"]}   # `ls` has no labels
+        lead = next(a for a, l in tabs.items() if l.get("herdr.space") == space and l.get("herdr.tab") == "lead")
+        ok = subprocess.run(["hc", "send", lead, f"homelab request {i} is now: {r['state']}. Read it with: homelab result {i}"], capture_output=True, timeout=30).returncode == 0
     except (OSError, ValueError, KeyError, StopIteration, subprocess.TimeoutExpired): ok = False
     return ok
 
 def sync():
     """Run by a timer: send what is waiting, ask about open requests, tell the Lead about changes."""
+    if not BOX.is_dir(): return 0
+    lock = open(BOX / ".lock", "w")
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError: return 0   # another sync is busy with it
     rs = every()
     for r in rs:
         if r["state"] == "waiting to be sent": send(r)
     live = [r for r in rs if r["state"] not in DONE and r["state"] != "waiting to be sent"]
     if live:
         a = call({"do": "get", "ids": [r["request"]["id"] for r in live]}) or {}
-        new = {x["id"]: x["state"] for x in a.get("requests", [])}
+        new = {x["id"]: x["state"] for x in a.get("requests", []) if "id" in x and "state" in x}
         for r in live:
             if new.get(r["request"]["id"], r["state"]) != r["state"]: r["state"] = new[r["request"]["id"]]; write(r)
     for r in rs:
@@ -105,7 +117,7 @@ def main(a):
         if a[0] == "cancel" and r["state"] == "waiting to be sent": r["state"] = r["told"] = "cancelled"; write(r); print("cancelled"); return 0
         x = call({"do": "cancel", "id": a[1]} if a[0] == "cancel" else {"do": "get", "ids": [a[1]], "answer": a[0] == "result"})
         if x is None: print(f"{r['state']} (the homelab squad's machine does not answer now)"); return 1
-        if not x["ok"]: print(x["why"]); return 1
+        if not x["ok"]: print(x.get("why")); return 1
         x = x["requests"][0] if x.get("requests") else x
         if x.get("state"): r["state"] = x["state"]; r["told"] = r["state"]; write(r)
         print(f"{a[1]}: {r['state']}" + (f": {r['why']}" if r.get("why") else ""))

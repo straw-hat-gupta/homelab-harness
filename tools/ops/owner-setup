@@ -1,0 +1,96 @@
+#!/bin/bash
+# owner-setup: the owner's three one-time steps for new agent VMs, on the Mac. Run it again at any time; finished steps are skipped.
+#   owner-setup tailscale | github | release     or no argument for all three, in order
+# Secrets are pasted without showing, travel on stdin, and end up only in /etc/ops on the ops VM, readable by opsbroker alone.
+set -euo pipefail
+cfg() {  # one value from the owner's private settings; a second argument is used when it is not there
+  python3 -c 'import json,os,sys
+v=json.load(open(os.path.expanduser(os.environ.get("HOMELAB_SETTINGS","~/.config/homelab/settings.json"))))
+for k in sys.argv[1].split("."): v=v.get(k) if isinstance(v,dict) else None
+if v is None and len(sys.argv)<3: sys.exit("settings: %s is missing"%sys.argv[1])
+print(sys.argv[2] if v is None else v)' "$@"
+}
+VMID=$(cfg ops.vmid); PVE=$(cfg proxmox_ssh); OPS=$(cfg ops.name); REPO=$(cfg ops.squad_repo); KEY=~/.ssh/squad_release
+[[ $VMID =~ ^[0-9]+$ && $PVE =~ ^[a-z][a-z0-9.-]*$ && $REPO =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "settings: bad ops.vmid, proxmox_ssh or ops.squad_repo" >&2; exit 1; }
+die() { echo "owner-setup: $*" >&2; exit 1; }
+NODE=$(ssh -n -o BatchMode=yes -o ConnectTimeout=5 "$PVE" "pvesh get /cluster/resources --type vm --output-format json" |
+  python3 -c 'import json,sys; print(next(r["node"] for r in json.load(sys.stdin) if r.get("vmid")==int(sys.argv[1])))' "$VMID")
+[[ $NODE =~ ^[a-z][a-z0-9-]+$ ]] || die "could not find $OPS in Proxmox"
+guest() {  # run a fixed line as root on the ops VM, with my stdin
+  ssh -o BatchMode=yes "$NODE" "qm guest exec $VMID --pass-stdin 1 --timeout 60 -- bash -c $(printf '%q' "$1")" |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); sys.stdout.write(d.get("out-data","")); sys.stderr.write(d.get("err-data","")); sys.exit(d.get("exitcode",1))'
+}
+put() { guest "umask 077; cat >/etc/ops/$1.new && chown opsbroker:opsbroker /etc/ops/$1.new && chmod 400 /etc/ops/$1.new && mv /etc/ops/$1.new /etc/ops/$1" || die "could not save $1 on $OPS"; }
+there() { guest "test -s /etc/ops/$1" </dev/null 2>/dev/null; }
+again() { [[ ${FORCE:-} == 1 ]]; }
+
+tailscale() {
+  if there tailscale-oauth.json && ! again; then echo "1. Tailscale: already done"; return; fi
+  echo "1. Tailscale: paste the client you made (Trust credentials page)"
+  read -rp "   Client ID: " ID; read -rsp "   Client secret (nothing will show): " SECRET; echo
+  [[ $ID =~ ^[A-Za-z0-9]+$ && $SECRET == tskey-client-* ]] || die "that does not look like a client ID and secret (the secret starts with tskey-client-). Nothing was saved"
+  # Try it: make an access token, then a one-time tag:workbox key that expires in a minute. Nothing joins with it.
+  printf '%s\n%s\n' "$ID" "$SECRET" | python3 -c '
+import json,sys,urllib.request,urllib.parse,urllib.error
+i,s=sys.stdin.read().split()
+def post(u,d,h): return json.load(urllib.request.urlopen(urllib.request.Request(u,data=d,headers=h),timeout=20))
+try:
+    t=post("https://api.tailscale.com/api/v2/oauth/token",urllib.parse.urlencode({"client_id":i,"client_secret":s}).encode(),{})["access_token"]
+except urllib.error.HTTPError as e: sys.exit("   Tailscale does not accept this ID and secret (HTTP %d)"%e.code)
+h={"Authorization":"Bearer "+t,"Content-Type":"application/json"}
+try:
+    post("https://api.tailscale.com/api/v2/tailnet/-/keys",json.dumps({"capabilities":{"devices":{"create":{"reusable":False,"ephemeral":True,"preauthorized":True,"tags":["tag:workbox"]}}},"expirySeconds":60,"description":"owner-setup check"}).encode(),h)["key"]
+except urllib.error.HTTPError as e: sys.exit("   The client works but cannot make keys for tag:workbox (HTTP %d). Check: Auth Keys = Write, tag = tag:workbox"%e.code)
+try:
+    urllib.request.urlopen(urllib.request.Request("https://api.tailscale.com/api/v2/tailnet/-/devices",headers=h),timeout=20)
+    sys.exit("   This client can also read your devices. Make one with only Auth Keys = Write")
+except urllib.error.HTTPError: pass' || die "nothing was saved"
+  printf '%s\n%s\n' "$ID" "$SECRET" | python3 -c 'import json,sys; i,s=sys.stdin.read().split(); print(json.dumps({"id":i,"secret":s}))' | put tailscale-oauth.json
+  unset SECRET; echo "   ok: saved, and limited to new tag:workbox machines"
+}
+
+github() {
+  if there squad-release.token && ! again; then echo "2. GitHub: already done"; return; fi
+  echo "2. GitHub: paste the read-only token for $REPO"
+  read -rsp "   Token (nothing will show): " TOKEN; echo
+  [[ $TOKEN == github_pat_* ]] || die "that is not a fine-grained token (it starts with github_pat_). Nothing was saved"
+  printf '%s\n' "$TOKEN" | python3 -c '
+import json,sys,urllib.request,urllib.error
+t=sys.stdin.read().strip(); repo=sys.argv[1]
+def get(p):
+    try: return 200,json.load(urllib.request.urlopen(urllib.request.Request("https://api.github.com"+p,headers={"Authorization":"Bearer "+t,"Accept":"application/vnd.github+json","User-Agent":"owner-setup"}),timeout=20))
+    except urllib.error.HTTPError as e: return e.code,None
+if get("/repos/%s/contents/README.md"%repo)[0]!=200: sys.exit("   This token cannot read %s. Check: repository access = only that one, Contents = Read-only"%repo)
+other=[r["full_name"] for r in (get("/user/repos?visibility=private&per_page=100")[1] or []) if r["full_name"]!=repo]
+if other: sys.exit("   This token also reaches: %s. Make one for %s only"%(", ".join(other),repo))' "$REPO" || die "nothing was saved"
+  printf '%s\n' "$TOKEN" | put squad-release.token
+  unset TOKEN; echo "   ok: saved, and it reaches no other private repository"
+}
+
+scratch_agent() { /usr/bin/ssh-agent /usr/bin/ssh-add -q --apple-use-keychain "$KEY"; }  # stores it; the agent ends at once
+
+release() {
+  echo "3. Release signing"
+  if [[ ! -f $KEY ]]; then
+    echo "   Making your signing key. Choose a passphrase; you need it for every release."
+    ssh-keygen -q -t ed25519 -C squad-release -f "$KEY"
+  fi
+  while ssh-keygen -y -P '' -f "$KEY" >/dev/null 2>&1; do
+    echo "   The key needs a passphrase (5 characters or more). Nothing shows while you type."; ssh-keygen -p -f "$KEY"
+  done
+  if ! SSH_ASKPASS=/usr/bin/false SSH_ASKPASS_REQUIRE=force scratch_agent </dev/null 2>/dev/null; then
+    echo "   Saving the passphrase in your Keychain. Type it once more:"
+    scratch_agent || die "that passphrase was not accepted"
+  fi
+  LINE="$(cfg ops.user) namespaces=\"git\" $(cut -d' ' -f1-2 "$KEY.pub")"
+  mkdir -p ~/.config/squad; [[ $(cat ~/.config/squad/allowed_signers 2>/dev/null) == "$LINE" ]] || printf '%s\n' "$LINE" >~/.config/squad/allowed_signers
+  printf '%s\n' "$LINE" | put allowed_signers
+  echo "   ok: key ready, passphrase in the Keychain"
+  "$(dirname "$0")/squad-release"
+}
+
+case ${1:-all} in
+  tailscale|github|release) FORCE=1; $1;;
+  all) tailscale; github; release; echo "All three are done.";;
+  *) echo "usage: owner-setup [tailscale|github|release]" >&2; exit 2;;
+esac

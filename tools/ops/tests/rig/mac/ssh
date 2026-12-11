@@ -1,0 +1,8 @@
+#!/bin/bash
+# Stand-in for ssh on the Mac: "pve-*" answers as a Proxmox node, dev@... is the test VM.
+while [[ $1 == -* ]]; do case $1 in -n) exec </dev/null; shift;; -o) shift 2;; *) shift;; esac; done
+h=$1; shift
+case $h in
+  pve-*) PATH="$(dirname "$0")/node:$PATH" bash -c "$*";;
+  dev@*) exec docker exec -i p15 runuser -l dev -c "export XDG_RUNTIME_DIR=/run/user/1000; $*";;
+esac

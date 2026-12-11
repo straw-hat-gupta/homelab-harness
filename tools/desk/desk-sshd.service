@@ -1,0 +1,35 @@
+[Unit]
+Description=Homelab request desk: SSH server on the Tailscale address only
+After=network.target tailscaled.service
+Wants=tailscaled.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=/bin/sh -c 'until ip -4 -o addr show | grep -qF " @ADDRESS@/"; do sleep 2; done'
+ExecStartPre=/usr/sbin/sshd -t -f /etc/desk/sshd_config
+ExecStart=/usr/sbin/sshd -D -e -f /etc/desk/sshd_config
+TimeoutStartSec=infinity
+Restart=always
+RestartSec=5
+# /run/sshd is shared with the normal SSH server, so it stays when this one stops.
+RuntimeDirectory=sshd
+RuntimeDirectoryPreserve=yes
+# Everything a request starts stays inside this service: it can write only its own folder and talk only over Tailscale.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/desk
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_KILL
+RestrictAddressFamilies=AF_INET AF_UNIX AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=100.64.0.0/10
+MemoryMax=1G
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

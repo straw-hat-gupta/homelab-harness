@@ -1,0 +1,596 @@
+#!/usr/bin/python3 -I
+"""ops-apply: the only path from the agents on the ops VM to the Proxmox write token.
+
+Run as:  ops <action> [args]      (= sudo -n -u opsbroker /usr/local/bin/ops-apply ...)
+
+- Uses token ops@pve!write (/etc/ops/write.token), which Proxmox limits to
+  pools `managed` and the lab. This script also refuses any VMID it cannot see there,
+  and every VMID on the protected list. Addresses and numbers: /etc/ops/homelab.json.
+- Every call is logged to journald (identifier ops-apply) and appended to
+  /var/log/ops-apply/ops-apply.log (append-only via chattr +a).
+- Only reads, `start`, `snapshot` and `lab-start` run directly. Everything else
+  creates a pending request that says in plain lines what will happen. It runs only after
+  an approval file written by root (via `ops-approve` on the owner's Mac, through the
+  Proxmox guest agent) matches those lines, and only if they are still true.
+- New workboxes: vm-create and vm-home live in
+  /usr/local/lib/ops-apply/newvm.py. vm-create needs the same approval.
+"""
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import secrets
+import ssl
+import sys
+import syslog
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+TOKEN_FILE = "/etc/ops/write.token"
+CONF_FILE = "/etc/ops/homelab.json"  # written by the installer from the owner's settings; root-owned
+CONF = {}
+POOL = "managed"
+STORAGE = "local-lvm"
+BRIDGE = "vmbr0"
+LOG_FILE = "/var/log/ops-apply/ops-apply.log"
+PENDING_DIR = "/var/lib/opsbroker/pending"
+APPROVAL_DIR = "/var/lib/ops-approvals"  # root:opsbroker 0750; only root writes
+APPROVAL_MAX_AGE = 3600
+TASK_TIMEOUT = 900
+NEWVM = "/usr/local/lib/ops-apply/newvm.py"
+
+SET_KEYS = {
+    "cores": r"^([1-9]|1[0-6])$",
+    "memory": r"^(5[1-9][0-9]|[6-9][0-9]{2}|[1-9][0-9]{3,4})$",  # 512..99999 MiB
+    "balloon": r"^(0|[1-9][0-9]{2,4})$",
+    "name": r"^[a-z0-9][a-z0-9-]{0,62}$",
+    "description": r"^[A-Za-z0-9_ .,:;()/@+=#-]{0,200}$",
+    "tags": r"^[a-z0-9_-]{1,30}(;[a-z0-9_-]{1,30}){0,9}$",
+    "onboot": r"^[01]$",
+}
+RE_VMID = re.compile(r"^[1-9][0-9]{2,8}$")
+RE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+RE_SNAP = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,39}$")
+RE_NODE = re.compile(r"^[a-z][a-z0-9-]{1,40}$")
+RE_REQ = re.compile(r"^[0-9a-f]{12}$")
+
+USAGE = """usage: ops <action> [args]
+
+read-only:
+  list                              guests in pool managed
+  status <vmid>
+  config <vmid>
+  snapshots <vmid>
+  pending                           requests waiting for approval
+  lab-status                        the shared test VM and its snapshots
+changes that run at once (logged):
+  start <vmid>
+  snapshot <vmid> <name>
+  lab-start
+changes that need the owner's approval (ops-approve on the owner's Mac):
+  shutdown|stop|reboot <vmid>
+  set <vmid> key=value [...]        keys: cores memory balloon name description tags onboot
+  grow-disk <vmid> <+GiB>           scsi0 only, grow only, 1-200
+  create <vmid> <name> [cores=2] [memory=2048] [disk=16] [node=NODE]
+                                    empty VM in pool managed, stopped
+  clone <src-vmid> <new-vmid> <name>
+  destroy <vmid>
+  rollback <vmid> <snapshot>
+  delsnapshot <vmid> <snapshot>
+  lab-reset                         the test VM back to snapshot `clean`; deletes everyone's test containers
+  run <request-id>                  execute an approved request
+new workboxes, in this order (each can be run again; --check changes nothing):
+  vm-create <name> purpose="WHAT IT IS FOR" [cores=4] [memory=8192] [disk=60]
+                                    shows the plan, needs approval; run it again after that
+  vm-home <name>                    latest signed squad release, agent folder, Claude Code, Codex, browser
+  vm-list                           workboxes and how far each one is
+  Projects and their tasks are added on the workbox itself, not from here.
+"""
+
+
+class OpsError(Exception):
+    pass
+
+
+def load_conf():
+    with open(CONF_FILE) as f:
+        CONF.update(json.load(f))
+
+
+def caller():
+    return os.environ.get("SUDO_USER") or str(os.getuid())
+
+
+def log(event, **fields):
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "caller": caller(), "event": event}
+    rec.update(fields)
+    line = json.dumps(rec, sort_keys=True)
+    syslog.openlog("ops-apply", syslog.LOG_PID, syslog.LOG_AUTH)
+    syslog.syslog(syslog.LOG_NOTICE, line)
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(line + "\n")
+    except OSError as e:
+        syslog.syslog(syslog.LOG_ERR, f"cannot append to {LOG_FILE}: {e}")
+
+
+def token(path=None):
+    with open(path or TOKEN_FILE) as f:
+        t = f.read().strip()
+    if not t.startswith("PVEAPIToken=ops@pve!" + ("" if path else "write=")):
+        raise OpsError("token file has unexpected format")
+    return t
+
+
+def api(method, path, params=None, token_file=None):
+    ctx = ssl.create_default_context()  # trusts the cluster root CA installed in the system store
+    data = None
+    url_q = ""
+    if params:
+        enc = urllib.parse.urlencode(params, doseq=True)
+        if method in ("GET", "DELETE"):
+            url_q = "?" + enc
+        else:
+            data = enc.encode()
+    last = None
+    for host in CONF["api_hosts"]:
+        req = urllib.request.Request(
+            f"https://{host}:8006/api2/json{path}{url_q}", data=data, method=method,
+            headers={"Authorization": token(token_file)})
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=30) as r:
+                return json.load(r).get("data")
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="replace")[:300]
+            raise OpsError(f"Proxmox API {method} {path}: HTTP {e.code} {e.reason} {body}")
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = e
+            continue
+    raise OpsError(f"no Proxmox API host reachable: {last}")
+
+
+def pool_guests(pool=POOL):
+    data = api("GET", f"/pools/{pool}") or {}
+    return {int(m["vmid"]): m for m in data.get("members", []) if m.get("type") == "qemu"}
+
+
+def guest(vmid):
+    if not RE_VMID.fullmatch(str(vmid)):
+        raise OpsError(f"bad vmid {vmid!r}")
+    if int(vmid) in CONF["protected"]:
+        raise OpsError(f"VM {vmid} is protected and not in pool {POOL} for this tool; refusing")
+    g = pool_guests().get(int(vmid))
+    if not g:
+        raise OpsError(f"VM {vmid} is not in pool {POOL}; refusing")
+    return g
+
+
+def wait_task(node, upid):
+    t0 = time.time()
+    while time.time() - t0 < TASK_TIMEOUT:
+        st = api("GET", f"/nodes/{node}/tasks/{urllib.parse.quote(upid, safe='')}/status")
+        if st.get("status") == "stopped":
+            return st.get("exitstatus", "?")
+        time.sleep(2)
+    return "timeout (task still running)"
+
+
+def run_task(node, method, path, params=None):
+    upid = api(method, path, params)
+    if isinstance(upid, str) and upid.startswith("UPID:"):
+        return wait_task(node, upid)
+    return "OK"
+
+
+def need(args, n, usage):
+    if len(args) != n:
+        raise OpsError(f"usage: {usage}")
+
+
+def kv(items, allowed):
+    out = {}
+    for it in items:
+        if "=" not in it:
+            raise OpsError(f"expected key=value, got {it!r}")
+        k, v = it.split("=", 1)
+        if k not in allowed or not re.fullmatch(allowed[k], v):
+            raise OpsError(f"key/value not allowed: {it!r}")
+        out[k] = v
+    return out
+
+
+# ---- actions -------------------------------------------------------------
+
+def a_list(args):
+    need(args, 0, "list")
+    gs = pool_guests()
+    if not gs:
+        print(f"pool {POOL} has no VMs")
+    for vmid, m in sorted(gs.items()):
+        print(f"{vmid}\t{m.get('name')}\t{m.get('node')}\t{m.get('status')}")
+    return "OK"
+
+
+def a_status(args):
+    need(args, 1, "status <vmid>")
+    g = guest(args[0])
+    st = api("GET", f"/nodes/{g['node']}/qemu/{args[0]}/status/current")
+    print(json.dumps({k: st.get(k) for k in ("vmid", "name", "status", "qmpstatus", "uptime", "cpus", "maxmem", "mem")}, indent=1))
+    return "OK"
+
+
+def a_config(args):
+    need(args, 1, "config <vmid>")
+    g = guest(args[0])
+    print(json.dumps(api("GET", f"/nodes/{g['node']}/qemu/{args[0]}/config"), indent=1, sort_keys=True))
+    return "OK"
+
+
+def a_snapshots(args):
+    need(args, 1, "snapshots <vmid>")
+    g = guest(args[0])
+    for s in api("GET", f"/nodes/{g['node']}/qemu/{args[0]}/snapshot"):
+        print(f"{s.get('name')}\t{s.get('snaptime', '')}\t{s.get('description', '')}")
+    return "OK"
+
+
+def a_start(args):
+    need(args, 1, "start <vmid>")
+    g = guest(args[0])
+    return run_task(g["node"], "POST", f"/nodes/{g['node']}/qemu/{args[0]}/status/start")
+
+
+def a_snapshot(args):
+    need(args, 2, "snapshot <vmid> <name>")
+    g = guest(args[0])
+    if not RE_SNAP.fullmatch(args[1]):
+        raise OpsError("bad snapshot name")
+    return run_task(g["node"], "POST", f"/nodes/{g['node']}/qemu/{args[0]}/snapshot",
+                    {"snapname": args[1], "description": f"ops-apply by {caller()}"})
+
+
+def show(text):
+    """Text from Proxmox in a line for the owner: one line, no control characters."""
+    return "".join(c if c.isprintable() else "?" for c in str(text))[:300]
+
+
+def vm_line(args, g):
+    return f"VM {args[0]} ({show(g.get('name'))}) on {g['node']}"
+
+
+def snaps(g, vmid):
+    return {s["name"]: s for s in api("GET", f"/nodes/{g['node']}/qemu/{vmid}/snapshot") or [] if s.get("name") != "current"}
+
+
+def taken_at(snap):
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(int(snap.get("snaptime") or 0))) + " UTC"
+
+
+def new_vmid(vmid, name):
+    if not RE_VMID.fullmatch(vmid) or not RE_NAME.fullmatch(name):
+        raise OpsError("bad new vmid or name")
+    if int(vmid) in CONF["protected"] or int(vmid) == CONF["lab"]["vmid"]:
+        raise OpsError(f"number {vmid} is protected")
+
+
+# Actions that need approval. Each gives (the lines the owner sees, the function that does it).
+# The lines are made again when the approved request runs; if one differs, nothing happens.
+
+def c_power(action, what):
+    def f(args):
+        need(args, 1, f"{action} <vmid>")
+        g = guest(args[0])
+        return [f"{what} {vm_line(args, g)}"], lambda: run_task(g["node"], "POST", f"/nodes/{g['node']}/qemu/{args[0]}/status/{action}")
+    return f
+
+
+def c_set(args):
+    if len(args) < 2:
+        raise OpsError("usage: set <vmid> key=value [...]")
+    g = guest(args[0])
+    params = kv(args[1:], SET_KEYS)
+    if len(params) != len(args) - 1:
+        raise OpsError("the same key is given twice")
+    now = api("GET", f"/nodes/{g['node']}/qemu/{args[0]}/config") or {}
+
+    def run():
+        api("PUT", f"/nodes/{g['node']}/qemu/{args[0]}/config", params)
+        return "OK"
+    return [f"change {vm_line(args, g)}"] + [f"{k}: {show(now.get(k, 'not set'))} -> {v or '(empty)'}" for k, v in params.items()], run
+
+
+def c_grow(args):
+    need(args, 2, "grow-disk <vmid> <+GiB>")
+    g = guest(args[0])
+    m = re.fullmatch(r"\+([1-9][0-9]?|1[0-9]{2}|200)", args[1])
+    if not m:
+        raise OpsError("size must be +1 .. +200 (GiB)")
+    now = (api("GET", f"/nodes/{g['node']}/qemu/{args[0]}/config") or {}).get("scsi0", "no disk")
+    return ([f"grow the disk of {vm_line(args, g)} by {m[1]} GiB; a disk cannot be made smaller again", f"disk now: {show(now)}"],
+            lambda: run_task(g["node"], "PUT", f"/nodes/{g['node']}/qemu/{args[0]}/resize", {"disk": "scsi0", "size": f"+{m[1]}G"}))
+
+
+def c_create(args):
+    if len(args) < 2:
+        raise OpsError("usage: create <vmid> <name> [cores=2] [memory=2048] [disk=16] [node=NODE]")
+    vmid, name = args[0], args[1]
+    new_vmid(vmid, name)
+    opts = kv(args[2:], {"cores": SET_KEYS["cores"], "memory": SET_KEYS["memory"],
+                         "disk": r"^([4-9]|[1-9][0-9]|1[0-9]{2}|200)$", "node": RE_NODE.pattern})
+    o = {"cores": "2", "memory": "2048", "disk": "16", "node": CONF["workbox"]["node"], **opts}
+    params = {
+        "vmid": vmid, "name": name, "pool": POOL, "ostype": "l26", "machine": "q35",
+        "cores": o["cores"], "memory": o["memory"], "balloon": "0",
+        "scsihw": "virtio-scsi-single",
+        "scsi0": f"{STORAGE}:{o['disk']},discard=on,iothread=1,ssd=1",
+        "net0": f"virtio,bridge={BRIDGE},firewall=1", "agent": "enabled=1",
+        "description": f"created by ops-apply ({caller()})", "start": "0",
+    }
+    return ([f"create an empty, stopped VM {vmid} ({name}) on {o['node']}, in pool {POOL}",
+             f"size: {o['cores']} cores, {o['memory']} MiB memory, {o['disk']} GiB disk on {STORAGE}, network {BRIDGE}"],
+            lambda: run_task(o["node"], "POST", f"/nodes/{o['node']}/qemu", params))
+
+
+def c_clone(args):
+    need(args, 3, "clone <src-vmid> <new-vmid> <name>")
+    g = guest(args[0])
+    new_vmid(args[1], args[2])
+    return ([f"copy {vm_line(args, g)}, with everything in it", f"the copy: VM {args[1]} ({args[2]}) on {g['node']}, stopped, in pool {POOL}, disk on {STORAGE}"],
+            lambda: run_task(g["node"], "POST", f"/nodes/{g['node']}/qemu/{args[0]}/clone",
+                             {"newid": args[1], "name": args[2], "pool": POOL, "full": "1", "storage": STORAGE}))
+
+
+def c_destroy(args):
+    need(args, 1, "destroy <vmid>")
+    g = guest(args[0])
+    cfg = api("GET", f"/nodes/{g['node']}/qemu/{args[0]}/config") or {}
+    disks = [f"{k} {show(v)}" for k, v in sorted(cfg.items()) if re.fullmatch(r"(scsi|virtio|sata|ide|efidisk|tpmstate|unused)[0-9]+", k)]
+
+    def run():
+        if g.get("status") != "stopped":
+            raise OpsError(f"VM {args[0]} must be stopped before destroy")
+        result = run_task(g["node"], "DELETE", f"/nodes/{g['node']}/qemu/{args[0]}", {"purge": "1", "destroy-unreferenced-disks": "1"})
+        if result == "OK" and os.path.exists(NEWVM):
+            newvm().forget(args[0])
+        return result
+    return [f"delete {vm_line(args, g)} for good, with its disks and snapshots"] + [f"disk: {d}" for d in disks] + \
+           [f"snapshots: {', '.join(sorted(snaps(g, args[0]))) or 'none'}"], run
+
+
+def c_snap(action, what):
+    def f(args):
+        need(args, 2, f"{action} <vmid> <snapshot>")
+        g = guest(args[0])
+        if not RE_SNAP.fullmatch(args[1]):
+            raise OpsError("bad snapshot name")
+        s = snaps(g, args[0]).get(args[1])
+        if not s:
+            raise OpsError(f"VM {args[0]} has no snapshot {args[1]}")
+        path = f"/nodes/{g['node']}/qemu/{args[0]}/snapshot/{args[1]}"
+        return ([what.format(vm=vm_line(args, g), snap=f"{args[1]}, taken {taken_at(s)}")],
+                lambda: run_task(g["node"], "DELETE", path) if action == "delsnapshot" else run_task(g["node"], "POST", path + "/rollback"))
+    return f
+
+
+# ---- the shared test VM: the one VM in its own pool ----------------------
+
+def lab_guest():
+    lab = CONF["lab"]
+    gs = pool_guests(lab["pool"])
+    if list(gs) != [lab["vmid"]] or gs[lab["vmid"]].get("name") != lab["name"]:
+        raise OpsError(f"pool {lab['pool']} must hold exactly {lab['name']} (VM {lab['vmid']}); refusing")
+    return gs[lab["vmid"]]
+
+
+def a_lab_status(args):
+    need(args, 0, "lab-status")
+    g, i = lab_guest(), CONF["lab"]["vmid"]
+    st = api("GET", f"/nodes/{g['node']}/qemu/{i}/status/current")
+    print(json.dumps({k: st.get(k) for k in ("vmid", "name", "status", "uptime", "cpus", "maxmem", "mem")}, indent=1))
+    for s in snaps(g, i).values():
+        print(f"snapshot {show(s['name'])}, taken {taken_at(s)}")
+    return "OK"
+
+
+def a_lab_start(args):
+    need(args, 0, "lab-start")
+    g = lab_guest()
+    return run_task(g["node"], "POST", f"/nodes/{g['node']}/qemu/{CONF['lab']['vmid']}/status/start")
+
+
+def c_lab_reset(args):
+    need(args, 0, "lab-reset")
+    g, i = lab_guest(), CONF["lab"]["vmid"]
+    s = snaps(g, i).get("clean")
+    if not s:
+        raise OpsError("the test VM has no snapshot `clean` yet; the owner makes it")
+
+    def run():
+        result = run_task(g["node"], "POST", f"/nodes/{g['node']}/qemu/{i}/snapshot/clean/rollback")
+        return a_lab_start([]) if result == "OK" else result
+    return [f"return the shared test VM {vm_line([i], g)} to snapshot clean, taken {taken_at(s)}, and start it",
+            "every project's test containers on it are deleted, also running ones"], run
+
+
+def c_vm_create(args):
+    return newvm().plan_lines(args), None  # runs through start_approved, with its own checks
+
+
+NEEDS_APPROVAL = {
+    "shutdown": c_power("shutdown", "shut down"), "stop": c_power("stop", "switch off at once, without a clean shutdown,"),
+    "reboot": c_power("reboot", "restart"), "set": c_set, "grow-disk": c_grow, "create": c_create, "clone": c_clone, "destroy": c_destroy,
+    "rollback": c_snap("rollback", "return {vm} to snapshot {snap}; everything changed on it since then is lost"),
+    "delsnapshot": c_snap("delsnapshot", "delete snapshot {snap}, of {vm}"), "lab-reset": c_lab_reset, "vm-create": c_vm_create,
+}
+
+
+def plan(action, args):
+    if action != "vm-create" and os.path.exists(NEWVM):
+        newvm().guard(action, args)
+    return NEEDS_APPROVAL[action](args)
+
+
+def req_hash(req):
+    canon = json.dumps({"id": req["id"], "action": req["action"], "args": req["args"], "will": req["will"]}, sort_keys=True)
+    return hashlib.sha256(canon.encode()).hexdigest()
+
+
+def new_request(action, args, will):
+    req = {"id": secrets.token_hex(6), "action": action, "args": args, "will": will, "requested_by": caller(),
+           "created": int(time.time()), "used": False}
+    req["hash"] = req_hash(req)
+    os.makedirs(PENDING_DIR, mode=0o700, exist_ok=True)
+    with open(os.path.join(PENDING_DIR, req["id"] + ".json"), "x") as f:
+        json.dump(req, f, indent=1)
+    log("pending", request=req["id"], action=action, args=args, will=will)
+    return req
+
+
+def pending_requests():
+    """Requests not used yet, oldest first."""
+    out = []
+    for fn in os.listdir(PENDING_DIR) if os.path.isdir(PENDING_DIR) else []:
+        if not fn.endswith(".json"):
+            continue
+        with open(os.path.join(PENDING_DIR, fn)) as f:
+            out.append(json.load(f))
+    return sorted((r for r in out if not r.get("used") and r.get("will")), key=lambda r: r["created"])
+
+
+def approved(rid):
+    return os.path.exists(os.path.join(APPROVAL_DIR, rid))
+
+
+def newvm():
+    spec = importlib.util.spec_from_file_location("newvm", NEWVM)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    m.core = sys.modules[__name__]
+    m.configure(CONF)
+    return m
+
+
+def request(action, args):
+    will, _ = plan(action, args)
+    same = [r for r in pending_requests() if (r["action"], r["args"], r.get("will")) == (action, args, will)]
+    req = same[-1] if same else new_request(action, args, will)
+    print(f"PENDING APPROVAL: request {req['id']}")
+    for line in will:
+        print(f"  {line}")
+    print(f"Ask the owner to approve it on the Mac:  ops-approve {req['id']}")
+    print(f"Then:  ops run {req['id']}")
+    return "PENDING"
+
+
+def a_pending(args):
+    need(args, 0, "pending")
+    rows = pending_requests()
+    for r in rows:
+        print(f"{r['id']}\t{r['action']} {' '.join(r['args'])}\tby {r['requested_by']}\t"
+              f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(r['created']))}\t{'APPROVED' if approved(r['id']) else 'waiting'}")
+    if not rows:
+        print("none")
+    return "OK"
+
+
+def a_run(args):
+    need(args, 1, "run <request-id>")
+    rid = args[0]
+    if not RE_REQ.fullmatch(rid):
+        raise OpsError("bad request id")
+    ppath = os.path.join(PENDING_DIR, rid + ".json")
+    apath = os.path.join(APPROVAL_DIR, rid)
+    if not os.path.exists(ppath):
+        raise OpsError(f"no request {rid}")
+    with open(os.path.join(PENDING_DIR, rid + ".lock"), "w") as lock:  # two runs at once: the second finds it used
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        req, do = use_approval(rid, ppath, apath)
+    log("approved-run", request=rid, action=req["action"], args=req["args"])
+    result = newvm().start_approved(req["args"], req) if req["action"] == "vm-create" else do()
+    return result, req["action"], req["args"]
+
+
+def use_approval(rid, ppath, apath):
+    """Check the approval and mark it used. Nothing has happened yet when this refuses."""
+    with open(ppath) as f:
+        req = json.load(f)
+    if req.get("used"):
+        raise OpsError(f"request {rid} was already used")
+    if not req.get("will"):
+        raise OpsError("this request is from an older version; ask for it again")
+    try:
+        st = os.stat(apath)
+    except FileNotFoundError:
+        raise OpsError(f"request {rid} is not approved (no approval from the owner)")
+    if st.st_uid != 0:
+        raise OpsError("approval file is not owned by root; refusing")
+    if time.time() - st.st_mtime > APPROVAL_MAX_AGE:
+        raise OpsError("approval is older than 1 hour; ask for a new one")
+    with open(apath) as f:
+        approved_hash = f.read().strip()
+    if approved_hash != req_hash(req) or approved_hash != req.get("hash"):
+        raise OpsError("approval does not match this request; refusing")
+    will, do = plan(req["action"], req["args"])
+    if will != req["will"]:
+        raise OpsError("something changed since this was approved; ask for it again")
+    req["used"] = True
+    req["used_at"] = int(time.time())
+    with open(ppath, "w") as f:
+        json.dump(req, f, indent=1)
+    return req, do
+
+
+ACTIONS = {
+    "list": a_list, "status": a_status, "config": a_config, "snapshots": a_snapshots,
+    "pending": a_pending,
+    "start": a_start, "snapshot": a_snapshot, "lab-status": a_lab_status, "lab-start": a_lab_start,
+}
+READ_ONLY = {"list", "status", "config", "snapshots", "pending", "lab-status", "vm-list"}
+VM_TOOLS = {"vm-create", "vm-home", "vm-list"}
+for _a in VM_TOOLS:
+    ACTIONS[_a] = lambda args, a=_a: newvm().main(a, args)
+
+
+def main(argv):
+    import pwd
+    if pwd.getpwuid(os.geteuid()).pw_name != "opsbroker":
+        print("run as: sudo -u opsbroker ops-apply ...", file=sys.stderr)
+        return 2
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    action, args = argv[0], argv[1:]
+    try:
+        load_conf()
+        if action in NEEDS_APPROVAL and action not in VM_TOOLS:
+            request(action, args)
+            return 0
+        if action == "run":
+            result, ract, rargs = a_run(args)
+            log("result", action=ract, args=rargs, request=args[0], result=str(result))
+            print(result)
+            return 0 if result == "OK" else 1
+        if action not in ACTIONS:
+            raise OpsError(f"unknown action {action!r}; see ops-apply help")
+        if action not in READ_ONLY | VM_TOOLS and os.path.exists(NEWVM):
+            newvm().guard(action, args)
+        if action not in READ_ONLY:
+            log("start", action=action, args=args)
+        result = ACTIONS[action](args)
+        if action not in READ_ONLY:
+            log("result", action=action, args=args, result=str(result))
+            print(result)
+        return 0 if result == "OK" else 1
+    except (OpsError, OSError, KeyError, ValueError) as e:
+        e = e if isinstance(e, OpsError) else f"{type(e).__name__}: {e}"
+        log("refused" if action not in READ_ONLY else "error", action=action, args=args, error=str(e))
+        print(f"ops-apply: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

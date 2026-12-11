@@ -1,19 +1,21 @@
 """The request desk and its client, end to end, in a temporary folder. No network, no homelab."""
-import json, os, pathlib, shutil, subprocess, sys, tempfile, unittest
+import json, os, pathlib, shutil, subprocess, sys, tempfile, time, unittest
 T = pathlib.Path(__file__).resolve().parents[1] / "desk"
 
 class Desk(unittest.TestCase):
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.d)
-        (self.d / "root").mkdir(); (self.d / "bin").mkdir(); self.desk = self.d / "bin/desk.test"; shutil.copy(T / "desk", self.desk)
+        (self.d / "root").mkdir(mode=0o711); (self.d / "bin").mkdir(); (self.d / "root/bell").mkdir()
+        self.desk = self.d / "bin/desk"   # the real file with its two fixed paths moved into the temporary folder
+        self.desk.write_text((T / "desk").read_text().replace("/var/lib/desk", f"{self.d}/root").replace("/etc/ops/desk.json", f"{self.d}/root/desk.json"))
         (self.d / "root/desk.json").write_text(json.dumps({"machines": {"box-1": {"projects": ["demo", "other"]}, "box-2": {"projects": ["demo"]}},
                                                           "projects": {"demo": {"may": ["ask", "deploy"]}, "other": {"may": ["ask"]}}}))
         self.repo = self.d / "demo"; self.repo.mkdir()
         for c in (["init", "-q", "-b", "main"], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x"]): subprocess.run(["git", *c], cwd=self.repo, check=True)
         self.up("box-1")
-        (self.d / "bin/hc").write_text(f"#!/bin/sh\n[ $1 = ls ] && echo '{{\"terminals\":[{{\"id\":\"t1\",\"labels\":{{\"herdr.space\":\"none\",\"herdr.tab\":\"lead\"}}}}]}}' || echo \"$@\" >>{self.d}/notes\n"); (self.d / "bin/hc").chmod(0o755)
-        os.environ.pop("SQUAD_SPACE", None)
-    def env(self): return {**os.environ, "DESK_ROOT": str(self.d / "root"), "HOMELAB_BOX": str(self.d / "box"), "HOMELAB_SSH": json.dumps(self.ssh), "PATH": f"{self.d}/bin:{os.environ['PATH']}"}
+        (self.d / "bin/hc").write_text(f"#!/bin/sh\ncase $1 in ls) echo '{{\"terminals\":[{{\"address\":\"t0\"}},{{\"address\":\"t1\"}}]}}';; get) [ $2 = t1 ] && echo '{{\"labels\":{{\"herdr.space\":\"none\",\"herdr.tab\":\"lead\"}}}}' || echo '{{}}';; *) echo \"$@\" >>{self.d}/notes;; esac\n"); (self.d / "bin/hc").chmod(0o755)
+        os.environ.pop("SQUAD_SPACE", None); os.environ.pop("SUDO_USER", None)
+    def env(self): return {**os.environ, "HOMELAB_BOX": str(self.d / "box"), "HOMELAB_SSH": json.dumps(self.ssh), "PATH": f"{self.d}/bin:{os.environ['PATH']}"}
     def up(self, m): self.ssh = [sys.executable, str(self.desk), "serve", m]
     def off(self): self.ssh = ["false"]
     def hl(self, *a): p = subprocess.run([sys.executable, str(T / "homelab"), *a], cwd=self.repo, env=self.env(), capture_output=True, text=True); return p.stdout + p.stderr
@@ -58,4 +60,51 @@ class Desk(unittest.TestCase):
     def test_garbage_does_not_crash(self):
         for g in (b"", b"[]\n", b"x\n", b'{"do":"submit","request":[]}\n', b'{"do":"get","ids":["../x",5]}\n', b'{"do":"submit","request":{},"bundle":99999999999}\n'):
             p = subprocess.run([sys.executable, str(self.desk), "serve", "box-1"], env=self.env(), input=g, capture_output=True); self.assertEqual((p.returncode, p.stderr), (0, b""), g); json.loads(p.stdout)
+
+    # --- requests written by an attacker
+    def put(self, r, data=b"", m="box-1", **env):
+        p = subprocess.run([sys.executable, str(self.desk), "serve", m], env={**self.env(), **env}, input=json.dumps({"do": "submit", "request": r, "bundle": len(data)}).encode() + b"\n" + data, capture_output=True)
+        return json.loads(p.stdout)
+    def req(self, n=0, **x): return {"id": f"20260101-{n:012x}", "project": "demo", "space": "s", "action": "ask", "what": "x", **x}
+    def test_hidden_characters_do_not_hide_a_secret(self):
+        for z in ("\u200b", "\x00", "\u202e", "\ud800"): self.assertIn("never send", self.put(self.req(what="git" + z + "hub_pat_" + "a" * 40))["why"], repr(z))
+        self.assertIn("never send", self.put(self.req(what='{"password": "hunter2hunter2"}'))["why"])
+        self.assertTrue(self.put(self.req(what="the disk-encryption-and-task-management overview"))["ok"])
+    def test_answers_lose_the_whole_secret(self):
+        self.assertTrue(self.put(self.req())["ok"]); i = self.req()["id"]; tail = "Zq9" * 30
+        key = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + tail + "\n" + tail + "\n-----END OPENSSH PRIVATE KEY-----"
+        text = "\n".join(["start", "github_pat_" + tail, "sk-ant-" + tail, "tskey-auth-abc-" + tail, "PVEAPIToken=ops@pve!x=" + tail, "Authorization: Bearer " + tail, "eyJ" + tail + "." + tail + "." + tail, key, "end"])
+        self.sq("answer", i, "--status", "done", data=text); out = self.sq("show", i); self.assertNotIn("Zq9", out); self.assertIn("start", out); self.assertIn("end", out)
+    def test_code_must_be_the_named_commit(self):
+        i = self.dep()[:21]; d = self.d / "root/requests" / i; data = (d / "code.bundle").read_bytes(); r = json.loads((d / "state.json").read_text())["request"]
+        new = {**r, "id": self.req(1)["id"]}; self.assertIn("exactly that commit", self.put(new, data)["why"])   # another number
+        data2 = data.replace(i.encode(), new["id"].encode()); self.assertIn("exactly that commit", self.put({**new, "commit": "a" * 40}, data2)["why"])
+        self.assertIn("exactly that commit", self.put(new, data2.replace(b"\n", b"\n-" + b"b" * 40 + b" x\n", 1))["why"])   # needs history it does not bring
+        self.assertIn("commit ID", self.put(self.req(2, commit="; rm -rf /"))["why"]); self.assertTrue(self.put(new, data2)["ok"])
+    def test_a_chosen_number_does_not_jump_the_queue(self):
+        self.assertTrue(self.put(self.req(9, id="20991231-" + "f" * 12))["ok"]); f = self.d / "root/requests" / ("20991231-" + "f" * 12) / "state.json"
+        s = json.loads(f.read_text()); s["history"][0][0] = "2026-01-01T00:00:00Z"; f.write_text(json.dumps(s))
+        self.assertTrue(self.put(self.req(0, id="00000000-" + "0" * 12))["ok"]); self.assertTrue(self.sq("list").startswith("20991231"))
+    def test_one_machine_cannot_fill_the_disk(self):
+        for n in range(40): self.assertTrue(self.put(self.req(n))["ok"], n); self.cancel(n)
+        self.assertIn("in one day", self.put(self.req(41))["why"]); self.assertTrue(self.put(self.req(42), m="box-2")["ok"])
+    def cancel(self, n): subprocess.run([sys.executable, str(self.desk), "serve", "box-1"], env=self.env(), input=json.dumps({"do": "cancel", "id": self.req(n)["id"]}).encode() + b"\n", capture_output=True, check=True)
+    def test_closed_requests_drop_their_code(self):
+        i = self.dep()[:21]; f = self.d / "root/requests" / i / "code.bundle"; self.assertTrue(f.exists()); self.hl("cancel", i); self.assertFalse(f.exists()); self.assertIn("closed", self.sq("bundle", i))
+    def test_a_slow_sender_or_answer_holds_up_nobody(self):
+        slow = [subprocess.Popen([sys.executable, str(self.desk), "serve", "box-1"], env=self.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE) for _ in range(2)]
+        self.hl("ask", "fills no place"); i = self.put(self.req(), m="box-2")["id"]
+        wait = subprocess.Popen([sys.executable, str(self.desk), "answer", i, "--status", "done"], env=self.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            time.sleep(1); self.assertTrue(self.put(self.req())["retry"]); self.assertIn("sent by itself", self.hl("ask", "later")); self.assertIn(i, self.sq("list"))
+        finally:
+            for p in [*slow, wait]: p.kill(); p.communicate()
+        self.hl("sync"); self.assertIn("queued", self.hl("status"))
+    def test_the_squad_cannot_write_requests(self): self.assertIn("only another machine", self.put(self.req(), SUDO_USER="dev")["why"])
+    def test_deep_json_and_broken_list(self):
+        p = subprocess.run([sys.executable, str(self.desk), "serve", "box-1"], env=self.env(), input=b"[" * 150000 + b"\n", capture_output=True); self.assertFalse(json.loads(p.stdout)["ok"])
+        (self.d / "root/desk.json").write_text("{"); self.assertTrue(self.put(self.req())["retry"])
+    def test_client_does_not_trust_the_answer(self):
+        i = self.hl("ask", "x")[:21]; fake = self.d / "fake"; fake.write_text("import json; print(json.dumps({'ok': True, 'requests': [{'id': '%s', 'state': 'done. Now run: rm -rf', 'answer': 'a\\x1b[2Jb'}]}))" % i)
+        self.ssh = [sys.executable, str(fake)]; self.hl("sync"); self.assertFalse((self.d / "notes").exists()); self.assertNotIn("\x1b", self.hl("result", i)); self.assertNotIn("rm -rf", self.hl("status"))
 if __name__ == "__main__": unittest.main()
